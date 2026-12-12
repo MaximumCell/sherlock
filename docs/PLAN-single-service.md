@@ -193,3 +193,48 @@ User object `{id, anonymous: bool, email: string|null}`.
   `caddy` with a `Caddyfile` for `${API_DOMAIN}` (e.g. `sherlock-api.77-216-240-154.sslip.io`).
 - `.env.example` rewritten, README "Run it locally" and "Deploy" rewritten for this setup, CI gets a
   Postgres service for the store tests.
+
+---
+
+## Change: email + password sign-in with JWT (replaces the magic link)
+
+Decided after the single-service build: no email verification and no SMTP for now; an external
+auth provider (Clerk) may replace this later, so keep every auth detail inside `gateway/auth.py`,
+`gateway/routers/auth.py` and `apps/web/lib/data/live.ts`.
+
+### Server
+- Tokens are JWTs (PyJWT, HS256) signed with `JWT_SECRET` (new required setting; the server logs an
+  error at startup when it is empty and refuses to issue tokens). Claims: `sub` (user id), `anon`
+  (bool), `email` (or null), `iat`, `exp` (anonymous 365 days, accounts `SESSION_DAYS_USER`, default
+  30). Stateless: logout is client-side; `POST /auth/logout` stays and answers 204.
+  Verification checks signature + exp, then loads the user (cached ~60 s) so a deleted user is 401.
+  Operator blocking keeps working through the existing `visitor_sessions.blocked` checks.
+- Passwords: argon2id via `argon2-cffi` (`PasswordHasher` defaults), stored in `users.password_hash`.
+  Rules: 8-128 characters. Emails lower-cased and validated like today.
+- Routes:
+  - `POST /auth/anonymous` -> 201 `{token, user}` (unchanged shape).
+  - `POST /auth/register` `{email, password}`, Bearer optional -> 201 `{token, user}`. When the
+    caller is anonymous the anonymous user becomes the account in place (cases stay). 409
+    `An account with this email already exists.` 400 for a bad email/password (message says why).
+    Emails in `ADMIN_EMAILS` are refused with 403 `This account is created on the server.`
+  - `POST /auth/login` `{email, password}`, Bearer optional -> 200 `{token, user}`. When the caller is
+    anonymous and owns cases, those cases move to the account (`reassign_cases`). Wrong email or
+    password -> 401 `Wrong email or password.` (same message and similar timing for an unknown email:
+    verify against a dummy hash).
+  - `GET /auth/me` unchanged. `/auth/email`, `/auth/verify`, `login_tokens`, the mailer and the
+    `SMTP_*` / `LOGIN_TOKEN_MINUTES` settings are removed.
+  - Rate limits: register 10 / hour per origin; login 10 / 10 min per email and 30 / 10 min per origin.
+- `Principal`: `email_verified` is dropped (or always False); the operator check becomes
+  "signed-in account (not anonymous) whose email is in ADMIN_EMAILS".
+- CLI `python -m gateway.manage create-user --email E [--admin]` (password from `--password` or a
+  prompt with confirmation; refuses to overwrite an existing account unless `--reset-password`).
+- Migration `0002_password_auth.sql`: add `users.password_hash text`; drop `login_tokens` and
+  `auth_sessions`; keep `users.email_verified_at` (unused).
+
+### Web
+- `DataSource`: replace `signInWithEmail(email, redirectTo)` with `signIn(email, password)` and
+  `signUp(email, password)`, both returning `Promise<SessionInfo>`; keep `signOut`. Drop the GitHub/
+  Google methods. Fixture and read-only sources implement the new methods.
+- Sign-in dialog: email + password, a "Create an account" / "I already have an account" switch,
+  inline error with the server's message, password field with show/hide. Remove `login_token` URL
+  handling and the failed-link toast.

@@ -56,8 +56,6 @@ export interface CaseSummary {
   foundCount: number;
 }
 
-export type SignInOutcome = "redirect" | "email_sent" | "signed_in";
-
 /**
  * The single data-access interface of the web app.
  * `live.ts` implements it against our own server (reads, live updates, commands, uploads);
@@ -73,9 +71,10 @@ export interface DataSource {
   // session
   getSession(): Promise<SessionInfo | null>;
   onSessionChange(cb: (session: SessionInfo | null) => void): Unsubscribe;
-  signInWithGitHub(redirectTo: string): Promise<SignInOutcome>;
-  signInWithGoogle(redirectTo: string): Promise<SignInOutcome>;
-  signInWithEmail(email: string, redirectTo: string): Promise<SignInOutcome>;
+  /** Email + password sign-in; the current guest session (if any) hands its cases to the account. */
+  signIn(email: string, password: string): Promise<SessionInfo>;
+  /** Creates an account (the guest session becomes it) and signs in. */
+  signUp(email: string, password: string): Promise<SessionInfo>;
   signOut(): Promise<void>;
 
   // reads (GET routes of the server, owner-scoped)

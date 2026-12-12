@@ -22,8 +22,9 @@ Copy `.env.example` to `.env.local`.
 | `NEXT_PUBLIC_FIXTURES` | `1` serves everything from the bundled fictional demo case |
 | `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` | Fixture mode only: act like a deployment that requires sign-in |
 
-Without `NEXT_PUBLIC_FIXTURES` the app always runs live against the server. Sign-in is by email link
-only; a guest session is created on first use and upgraded in place when the link is opened.
+Without `NEXT_PUBLIC_FIXTURES` the app always runs live against the server. Sign-in is email +
+password; a guest session is created on first use and upgraded in place when an account is created
+or signed into (its cases move over).
 The session token lives in `localStorage` (`sherlock.session`).
 
 ## Scripts

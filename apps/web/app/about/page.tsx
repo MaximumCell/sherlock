@@ -33,7 +33,7 @@ const DOES_NOT = [
 const STEPS: [title: string, body: string][] = [
   [
     "Reading",
-    "Your browser starts a guest session on the Sherlock server (or signs in with an email link) and reads investigations, results, links and scan progress from it. Each account only sees its own cases. Changes arrive live.",
+    "Your browser starts a guest session on the Sherlock server (or signs in with an email and password) and reads investigations, results, links and scan progress from it. Each account only sees its own cases. Changes arrive live.",
   ],
   [
     "Asking",

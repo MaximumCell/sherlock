@@ -15,7 +15,7 @@ import { useStartSearch } from "./use-start-search";
 
 /**
  * Resumes the search a visitor started before signing in, once the session can run it
- * (after the OAuth or magic-link round trip, or at once in fixture mode). The one-time
+ * (right after signing in or creating an account). The one-time
  * authorisation acknowledgement is still asked first when it was never given.
  */
 export function PendingSearchResumer() {

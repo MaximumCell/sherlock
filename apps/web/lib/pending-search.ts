@@ -1,6 +1,6 @@
 /**
  * A search an anonymous visitor started before signing in, kept in sessionStorage so it can
- * resume after the sign-in round trip (OAuth or magic-link redirects reload the page).
+ * resume after the sign-in round trip (and to survive a page reload).
  * Every access is wrapped: private windows and blocked storage simply lose the pending search.
  */
 import { TARGET_TYPES, type NameHints, type TargetType } from "./types";

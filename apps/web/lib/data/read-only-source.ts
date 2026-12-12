@@ -26,9 +26,8 @@ export function createReadOnlyDataSource(base: DataSource, view: AdminCaseView):
     admin: base.admin,
     getSession: () => base.getSession(),
     onSessionChange: (cb) => base.onSessionChange(cb),
-    signInWithGitHub: () => refuse(),
-    signInWithGoogle: () => refuse(),
-    signInWithEmail: () => refuse(),
+    signIn: () => refuse(),
+    signUp: () => refuse(),
     signOut: () => refuse(),
 
     listCaseSummaries: () => Promise.resolve([]),

@@ -1,9 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { toast } from "sonner";
 import { resolveEnv } from "../env";
 import { createLiveDataSource, SESSION_STORAGE_KEY, toChangeEvent } from "./live";
-
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const env = resolveEnv({ apiUrl: "http://api.test" });
 const UID = "00000000-0000-4000-8000-0000000000aa";
@@ -100,54 +97,6 @@ describe("live session", () => {
     expect(log.filter((l) => l.path === "/cases")).toHaveLength(2);
   });
 
-  it("verifies a login_token from the URL, stores the new token and strips the parameter", async () => {
-    window.history.replaceState(null, "", "/cases?x=1&login_token=magic#top");
-    const storage = memoryStorage({ [SESSION_STORAGE_KEY]: "guest" });
-    const { fn, log } = mockFetch({
-      "POST /auth/verify": () => json(200, { token: "signed", user: { id: UID, anonymous: false, email: "me@x.co" } }),
-      "GET /auth/me": () => json(200, { id: UID, anonymous: false, email: "me@x.co" }),
-    });
-    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
-    const session = await ds.getSession();
-    expect(session).toEqual({ userId: UID, anonymous: false, email: "me@x.co" });
-    const verify = log.find((l) => l.path === "/auth/verify");
-    expect(verify?.auth).toBe("Bearer guest");
-    expect(JSON.parse(String(verify?.init.body))).toEqual({ login_token: "magic" });
-    expect(storage.getItem(SESSION_STORAGE_KEY)).toBe("signed");
-    expect(window.location.search).toBe("?x=1");
-    expect(window.location.hash).toBe("#top");
-  });
-
-  it("tells the user when the sign-in link was rejected, and still strips it from the URL", async () => {
-    window.history.replaceState(null, "", "/cases?login_token=old");
-    vi.mocked(toast.error).mockClear();
-    const detail = "This sign-in link has expired or was already used.";
-    const { fn } = mockFetch({
-      "POST /auth/verify": () => json(400, { detail }),
-      "POST /auth/anonymous": () => json(201, { token: "guest", user: anonUser }),
-    });
-    const ds = createLiveDataSource(env, { fetchImpl: fn, storage: memoryStorage() });
-    expect((await ds.getSession())?.anonymous).toBe(true);
-    expect(toast.error).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(toast.error).mock.calls[0]?.[1]).toMatchObject({ description: detail });
-    expect(window.location.search).toBe("");
-  });
-
-  it("shows the gateway's own message when the server cannot be reached", async () => {
-    window.history.replaceState(null, "", "/?login_token=old");
-    vi.mocked(toast.error).mockClear();
-    const fn = vi.fn(async (input: RequestInfo | URL) =>
-      String(input).endsWith("/auth/verify")
-        ? Promise.reject(new TypeError("offline"))
-        : json(201, { token: "guest", user: anonUser }),
-    );
-    const ds = createLiveDataSource(env, { fetchImpl: fn as unknown as typeof fetch, storage: memoryStorage() });
-    await ds.getSession();
-    expect(toast.error).toHaveBeenCalledTimes(1);
-    const description = (vi.mocked(toast.error).mock.calls[0]?.[1] as { description: string }).description;
-    expect(description).toMatch(/did not respond/i);
-  });
-
   it("calls onResync on every open of a case stream, the first one included", async () => {
     let opens = 0;
     const fn = vi.fn(async (input: RequestInfo | URL) => {
@@ -168,27 +117,55 @@ describe("live session", () => {
     expect(onResync.mock.calls.length).toBe(opens);
   });
 
-  it("sends the email link request with redirect_to and reports email_sent", async () => {
+  it("signs in with email and password: sends the guest Bearer, stores the token, emits the session", async () => {
+    const storage = memoryStorage({ [SESSION_STORAGE_KEY]: "guest" });
     const { fn, log } = mockFetch({
-      "POST /auth/anonymous": () => json(201, { token: "t", user: anonUser }),
-      "POST /auth/email": () => json(202, { sent: true }),
+      "POST /auth/login": () => json(200, { token: "jwt1", user: { id: UID, anonymous: false, email: "me@x.co" } }),
     });
-    const ds = createLiveDataSource(env, { fetchImpl: fn, storage: memoryStorage() });
-    expect(await ds.signInWithEmail("me@x.co", "http://localhost:3000/")).toBe("email_sent");
-    const call = log.find((l) => l.path === "/auth/email");
-    expect(call?.auth).toBe("Bearer t");
-    expect(JSON.parse(String(call?.init.body))).toEqual({ email: "me@x.co", redirect_to: "http://localhost:3000/" });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
+    const seen: unknown[] = [];
+    ds.onSessionChange((s) => seen.push(s));
+    const session = await ds.signIn("me@x.co", "hunter2hunter2");
+    expect(session).toEqual({ userId: UID, anonymous: false, email: "me@x.co" });
+    const call = log.find((l) => l.path === "/auth/login");
+    expect(call?.auth).toBe("Bearer guest");
+    expect(JSON.parse(String(call?.init.body))).toEqual({ email: "me@x.co", password: "hunter2hunter2" });
+    expect(storage.getItem(SESSION_STORAGE_KEY)).toBe("jwt1");
+    expect(seen).toEqual([session]);
+    expect(await ds.getSession()).toEqual(session);
   });
 
-  it("rejects OAuth sign-in and signs out by clearing the token", async () => {
+  it("signs up through /auth/register without a token when there is none", async () => {
+    const storage = memoryStorage();
+    const { fn, log } = mockFetch({
+      "POST /auth/register": () => json(201, { token: "jwt2", user: { id: UID, anonymous: false, email: "new@x.co" } }),
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
+    expect((await ds.signUp("new@x.co", "longenough1")).email).toBe("new@x.co");
+    expect(log[0]?.auth).toBeNull();
+    expect(storage.getItem(SESSION_STORAGE_KEY)).toBe("jwt2");
+  });
+
+  it("surfaces the server's detail on a failed sign-in and keeps the old token", async () => {
+    const storage = memoryStorage({ [SESSION_STORAGE_KEY]: "guest" });
+    const { fn } = mockFetch({
+      "POST /auth/login": () => json(401, { detail: "Wrong email or password." }),
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
+    await expect(ds.signIn("me@x.co", "nope-nope")).rejects.toMatchObject({
+      status: 401,
+      detail: "Wrong email or password.",
+    });
+    expect(storage.getItem(SESSION_STORAGE_KEY)).toBe("guest");
+  });
+
+  it("signs out by clearing the token", async () => {
     const storage = memoryStorage();
     const { fn, log } = mockFetch({
       "POST /auth/anonymous": () => json(201, { token: "t", user: anonUser }),
       "POST /auth/logout": () => new Response(null, { status: 204 }),
     });
     const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
-    await expect(ds.signInWithGoogle("/")).rejects.toThrow(/not available/);
-    await expect(ds.signInWithGitHub("/")).rejects.toThrow(/not available/);
     await ds.getSession();
     const seen: unknown[] = [];
     ds.onSessionChange((s) => seen.push(s));

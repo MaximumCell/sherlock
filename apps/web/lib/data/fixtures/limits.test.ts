@@ -16,8 +16,17 @@ describe("fixture search limits", () => {
     const err = await ds.createCase(body("octocat")).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(GatewayError);
     expect((err as GatewayError).status).toBe(401);
-    await ds.signInWithEmail("kit@example.com", "/");
+    await ds.signIn("kit@example.com", "correct horse");
     await expect(ds.createCase(body("octocat"))).resolves.toBeTruthy();
+  });
+
+  it("signs in with any email and a password of 8+ characters, and rejects a short one", async () => {
+    const ds = createFixtureDataSource({ latencyMs: 0, tickMs: 0 });
+    await expect(ds.signUp("kit@example.com", "short")).rejects.toMatchObject({ status: 400 });
+    await expect(ds.signUp("kit@example.com", "long enough")).resolves.toMatchObject({
+      anonymous: false,
+      email: "kit@example.com",
+    });
   });
 
   it("shows busy, limit and active-search refusals for the trigger values", async () => {

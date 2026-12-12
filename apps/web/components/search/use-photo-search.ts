@@ -21,7 +21,7 @@ import { usePhotoUpload } from "./use-photo-upload";
  * acknowledgement, the upload, then `onUploaded(value)` with the `storage://` target value.
  *
  * Sign-in: the photo is kept in memory. When the dialog signs in without leaving the page the
- * search carries on; a sign-in page (email link, Google) cannot keep the photo, so a reminder
+ * search carries on; a sign-in that reloads the page cannot keep the photo, so a reminder
  * asks for it again afterwards.
  */
 export function usePhotoSearch({

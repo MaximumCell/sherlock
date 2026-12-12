@@ -3,7 +3,6 @@
  * Sessions are opaque bearer tokens kept in localStorage, reads are plain GET routes, live
  * updates are a Server-Sent Events stream and uploads are multipart POSTs.
  */
-import { toast } from "sonner";
 import type { AppEnv } from "../env";
 import { toPlatformEntries } from "../platforms";
 import type {
@@ -53,7 +52,6 @@ import type {
 } from "./types";
 
 export const SESSION_STORAGE_KEY = "sherlock.session";
-const LOGIN_TOKEN_PARAM = "login_token";
 
 const ROW_MAPPERS = {
   cases: toCase,
@@ -140,7 +138,6 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
   let memoryToken: string | null = null;
   let current: SessionInfo | null = null;
   let pendingSession: Promise<SessionInfo | null> | null = null;
-  let loginHandled = false;
   const listeners = new Set<(session: SessionInfo | null) => void>();
 
   const emit = (session: SessionInfo | null) => listeners.forEach((l) => l(session));
@@ -189,37 +186,17 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
     return res.session;
   }
 
-  /** `?login_token=` from a magic link: exchange it, then take it out of the address bar. */
-  async function verifyLoginToken(): Promise<void> {
-    if (loginHandled || typeof window === "undefined") return;
-    const url = new URL(window.location.href);
-    const loginToken = url.searchParams.get(LOGIN_TOKEN_PARAM);
-    if (!loginToken) return;
-    loginHandled = true;
-    url.searchParams.delete(LOGIN_TOKEN_PARAM);
-    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
-    try {
-      const res = toTokenSession(
-        await gateway<unknown>("/auth/verify", {
-          method: "POST",
-          body: { login_token: loginToken },
-          token: readToken(),
-          retry: false,
-        }),
-      );
-      if (res) storeSession(res.token, res.session);
-    } catch (err) {
-      // an expired or used link: carry on with the current (or a new guest) session, and say so
-      toast.error("Could not sign you in", {
-        description:
-          err instanceof GatewayError && err.detail ? err.detail : "The sign-in link was not accepted. Request a new one.",
-        duration: 10000,
-      });
-    }
+  /** Email + password exchange: the guest token (if any) goes along so the server upgrades it. */
+  async function authenticate(path: "/auth/login" | "/auth/register", email: string, password: string) {
+    const res = toTokenSession(
+      await gateway<unknown>(path, { method: "POST", body: { email, password }, token: readToken(), retry: false }),
+    );
+    if (!res) throw new Error("Could not sign in: unexpected answer from the server");
+    storeSession(res.token, res.session);
+    return res.session;
   }
 
   async function ensureSession(): Promise<SessionInfo | null> {
-    await verifyLoginToken();
     if (current && readToken()) return current;
     const token = readToken();
     if (token) {
@@ -302,17 +279,8 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
       };
     },
 
-    signInWithGitHub: () => Promise.reject(new Error("GitHub sign-in is not available. Use the email link.")),
-    signInWithGoogle: () => Promise.reject(new Error("Google sign-in is not available. Use the email link.")),
-
-    async signInWithEmail(email, redirectTo) {
-      await command<unknown>("/auth/email", {
-        method: "POST",
-        body: { email, redirect_to: redirectTo },
-        retry: false,
-      });
-      return "email_sent";
-    },
+    signIn: (email, password) => authenticate("/auth/login", email, password),
+    signUp: (email, password) => authenticate("/auth/register", email, password),
 
     async signOut() {
       const token = readToken();

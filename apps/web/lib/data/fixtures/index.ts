@@ -121,6 +121,14 @@ export function createFixtureDataSource(options: FixtureOptions = {}): FixtureDa
 
   let session: SessionInfo = { userId: FIXTURE_USER_ID, anonymous: true, email: null };
   const sessionListeners = new Set<(s: SessionInfo | null) => void>();
+  /** Any email with a password of 8+ characters signs in; nothing is stored. */
+  const fixtureSignIn = (email: string, password: string): SessionInfo => {
+    if (!email.includes("@")) throw new GatewayError(400, "Enter a valid email address.");
+    if (password.length < 8) throw new GatewayError(400, "Password must be at least 8 characters.");
+    session = { ...session, anonymous: false, email: email.trim().toLowerCase() };
+    sessionListeners.forEach((l) => l(session));
+    return session;
+  };
   const caseListeners = new Map<string, Set<(e: ChangeEvent) => void>>();
   const listListeners = new Set<() => void>();
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -343,20 +351,11 @@ export function createFixtureDataSource(options: FixtureOptions = {}): FixtureDa
       sessionListeners.add(cb);
       return () => sessionListeners.delete(cb);
     },
-    async signInWithGitHub() {
-      session = { ...session, anonymous: false, email: "investigator@example.com" };
-      sessionListeners.forEach((l) => l(session));
-      return "signed_in";
+    async signIn(email, password) {
+      return fixtureSignIn(email, password);
     },
-    async signInWithGoogle() {
-      session = { ...session, anonymous: false, email: "investigator@example.com" };
-      sessionListeners.forEach((l) => l(session));
-      return "signed_in";
-    },
-    async signInWithEmail(email) {
-      session = { ...session, anonymous: false, email };
-      sessionListeners.forEach((l) => l(session));
-      return "signed_in";
+    async signUp(email, password) {
+      return fixtureSignIn(email, password);
     },
     async signOut() {
       session = { userId: FIXTURE_USER_ID, anonymous: true, email: null };

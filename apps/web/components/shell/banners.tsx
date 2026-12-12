@@ -2,7 +2,6 @@
 
 import { FlaskConical, TriangleAlert } from "lucide-react";
 import { useData } from "@/components/providers/data-provider";
-import { env } from "@/lib/env";
 import { cn } from "@/lib/utils";
 
 function Banner({ tone, children }: { tone: "warning" | "info"; children: React.ReactNode }) {
@@ -33,22 +32,6 @@ function Banner({ tone, children }: { tone: "warning" | "info"; children: React.
 /** Tells the visitor which data they are looking at. Never silent about fixture mode. */
 export function Banners() {
   const { mode } = useData();
-  if (env.fallback) {
-    return (
-      <Banner tone="warning">
-        <strong className="font-semibold">Supabase is not configured.</strong>{" "}
-        {env.missingSupabaseVars.map((name, i) => (
-          <span key={name}>
-            {i > 0 ? " and " : ""}
-            <code className="font-mono text-xs">{name}</code>
-          </span>
-        ))}{" "}
-        {env.missingSupabaseVars.length === 1 ? "is" : "are"} missing or invalid, so the app is
-        running on built-in made-up demo data
-        {env.isDevelopment ? " (automatic fallback in development)" : ""}. Nothing is saved.
-      </Banner>
-    );
-  }
   if (mode === "fixtures") {
     return (
       <Banner tone="info">

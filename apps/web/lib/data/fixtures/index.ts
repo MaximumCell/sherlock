@@ -1,7 +1,7 @@
 /**
  * In-memory implementation of `DataSource`. It serves the bundled fictional
  * demo data, accepts every command, and simulates job progress with timers,
- * emitting the same change events Supabase Realtime would.
+ * emitting the same change events the live event stream would.
  */
 import { createDemoAdminSource } from "../../admin/demo-source";
 import type { AdminCaseView, CaseMeta } from "../../admin/types";

@@ -60,7 +60,7 @@ export type SignInOutcome = "redirect" | "email_sent" | "signed_in";
 
 /**
  * The single data-access interface of the web app.
- * `supabase.ts` implements it against Supabase (reads + Realtime) and the gateway (commands);
+ * `live.ts` implements it against our own server (reads, live updates, commands, uploads);
  * `fixtures/` implements it fully in memory.
  */
 export interface DataSource {
@@ -78,7 +78,7 @@ export interface DataSource {
   signInWithEmail(email: string, redirectTo: string): Promise<SignInOutcome>;
   signOut(): Promise<void>;
 
-  // reads (Supabase under RLS)
+  // reads (GET routes of the server, owner-scoped)
   listCaseSummaries(): Promise<CaseSummary[]>;
   getCase(id: string): Promise<Case | null>;
   listFindings(caseId: string): Promise<Finding[]>;
@@ -87,7 +87,7 @@ export interface DataSource {
   listEntities(caseId: string): Promise<Entity[]>;
   listAudit(caseId?: string): Promise<AuditEntry[]>;
 
-  // realtime
+  // live updates (Server-Sent Events)
   subscribeCase(caseId: string, onEvent: (event: ChangeEvent) => void): Unsubscribe;
   subscribeCaseList(onChange: () => void): Unsubscribe;
 
@@ -114,9 +114,9 @@ export interface DataSource {
   /** Records the choice; returns the entities added as pivot suggestions (no scans start). */
   confirmCandidate(caseId: string, candidateId: string): Promise<Entity[]>;
 
-  // photo uploads (private Storage bucket `media`, see lib/uploads.ts)
+  // photo uploads (private `media` storage on the server, see lib/uploads.ts)
   /** Uploads a checked photo to `media/uploads/<uid>/<random uuid>.<ext>`; returns the
-   *  `storage://` target value. Rejects with the Storage error (see `classifyUploadError`). */
+   *  `storage://` target value. Rejects with the upload error (see `classifyUploadError`). */
   uploadPhoto(file: Blob, ext: string): Promise<string>;
   /** A short-lived URL to show an uploaded photo to its owner; null when it cannot be shown. */
   photoUrl(value: string): Promise<string | null>;

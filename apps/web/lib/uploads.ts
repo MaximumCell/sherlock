@@ -1,8 +1,8 @@
 /**
  * Photo uploads for an image search: pure rules shared by the search box, the data layer and
- * the results view. A photo goes to the PRIVATE Storage bucket `media` under
- * `uploads/<auth uid>/<random uuid>.<ext>` (never the original file name) and the search runs on
- * `storage://media/uploads/<uid>/<file>`. The gateway accepts that value only from the uploader;
+ * the results view. A photo goes to the server's private `media` storage under
+ * `uploads/<user id>/<random uuid>.<ext>` (named by the server, never the original file name) and the search runs on
+ * `storage://media/uploads/<uid>/<file>`. The server accepts that value only from the uploader;
  * the photo is deleted with the investigation.
  */
 import type { TargetType } from "./types";
@@ -84,29 +84,28 @@ export function displayTargetValue(value: string): string {
 
 export type UploadErrorKind = "not_set_up" | "too_large" | "bad_type" | "signed_out" | "other";
 
-/** Plain-English message for a failed upload. Storage errors carry `statusCode` / `message`. */
+/**
+ * Plain-English message for a failed upload. The server answers `POST /uploads` with 401/403
+ * (sign in), 404 (no upload route), 413 (over 8 MB) or 415 (not an image); a network failure
+ * has status 0 or is a plain `TypeError`.
+ */
 export function classifyUploadError(err: unknown): { kind: UploadErrorKind; message: string } {
   const rec = typeof err === "object" && err !== null ? (err as Record<string, unknown>) : {};
-  const status = String(rec.statusCode ?? rec.status ?? "");
-  const text =
-    `${typeof rec.message === "string" ? rec.message : String(err)} ${typeof rec.error === "string" ? rec.error : ""}`.toLowerCase();
-  if (status === "413" || /maximum allowed size|too large|payload/.test(text))
+  const status = Number(rec.status ?? rec.statusCode ?? 0);
+  if (status === 413)
     return { kind: "too_large", message: "This photo is larger than the server accepts (8 MB)." };
-  if (status === "415" || /mime type|content type/.test(text))
+  if (status === 415)
     return {
       kind: "bad_type",
       message: "The server does not accept this file type. Choose a JPEG, PNG, WebP or GIF photo.",
     };
-  if (/not signed in|jwt|session/.test(text) && status === "401")
+  if (status === 401)
     return {
       kind: "signed_out",
       message: "Your session ended. Sign in again and choose the photo.",
     };
-  if (
-    ["400", "401", "403", "404"].includes(status) ||
-    /row-level security|bucket not found|unauthorized|not found|policy/.test(text)
-  )
-    return { kind: "not_set_up", message: NOT_SET_UP_MESSAGE };
+  if (status === 403) return { kind: "signed_out", message: PHOTO_NEEDS_SIGN_IN };
+  if (status === 404) return { kind: "not_set_up", message: NOT_SET_UP_MESSAGE };
   return {
     kind: "other",
     message: "The photo could not be uploaded. Check your connection and try again.",

@@ -3,6 +3,7 @@ import { savePhotoReminder, takePhotoReminder } from "./pending-search";
 import {
   IDLE,
   NOT_SET_UP_MESSAGE,
+  PHOTO_NEEDS_SIGN_IN,
   checkPhotoFile,
   classifyUploadError,
   displayTargetValue,
@@ -79,15 +80,25 @@ describe("photo targets", () => {
 });
 
 describe("upload errors", () => {
-  it("reads a storage permission error as 'not set up yet'", () => {
-    const rls = { statusCode: "403", message: "new row violates row-level security policy" };
-    expect(classifyUploadError(rls)).toEqual({ kind: "not_set_up", message: NOT_SET_UP_MESSAGE });
-    expect(classifyUploadError({ statusCode: "404", message: "Bucket not found" }).kind).toBe("not_set_up");
+  it("asks for sign-in on 401 and 403", () => {
+    expect(classifyUploadError({ status: 401, message: "no" }).kind).toBe("signed_out");
+    expect(classifyUploadError({ status: 403, message: "Sign in" })).toEqual({
+      kind: "signed_out",
+      message: PHOTO_NEEDS_SIGN_IN,
+    });
+  });
+  it("reads a missing route as 'not set up yet'", () => {
+    expect(classifyUploadError({ status: 404, message: "Not Found" })).toEqual({
+      kind: "not_set_up",
+      message: NOT_SET_UP_MESSAGE,
+    });
   });
   it("names size and type refusals, and falls back to a connection hint", () => {
-    expect(classifyUploadError({ statusCode: "413", message: "The object exceeded the maximum allowed size" }).kind).toBe("too_large");
-    expect(classifyUploadError({ statusCode: "415", message: "mime type image/svg+xml is not supported" }).kind).toBe("bad_type");
+    expect(classifyUploadError({ status: 413, message: "too big" }).kind).toBe("too_large");
+    expect(classifyUploadError({ status: 415, message: "not an image" }).kind).toBe("bad_type");
+    expect(classifyUploadError({ status: 0, message: "The server could not be reached." }).kind).toBe("other");
     expect(classifyUploadError(new TypeError("Failed to fetch")).kind).toBe("other");
+    expect(classifyUploadError({ status: 500, message: "boom" }).kind).toBe("other");
   });
 });
 

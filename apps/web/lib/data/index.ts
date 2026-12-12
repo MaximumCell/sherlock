@@ -1,6 +1,6 @@
 import { env, type DataMode } from "../env";
 import { createFixtureDataSource } from "./fixtures";
-import { createSupabaseDataSource } from "./supabase";
+import { createLiveDataSource } from "./live";
 import type { DataSource } from "./types";
 
 const instances = new Map<DataMode, DataSource>();
@@ -9,7 +9,7 @@ const instances = new Map<DataMode, DataSource>();
 export function getDataSource(mode: DataMode): DataSource {
   let source = instances.get(mode);
   if (!source) {
-    source = mode === "supabase" ? createSupabaseDataSource(env) : createFixtureDataSource();
+    source = mode === "live" ? createLiveDataSource(env) : createFixtureDataSource();
     instances.set(mode, source);
   }
   return source;

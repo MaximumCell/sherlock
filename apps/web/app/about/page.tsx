@@ -33,15 +33,15 @@ const DOES_NOT = [
 const STEPS: [title: string, body: string][] = [
   [
     "Reading",
-    "Your browser signs in to Supabase (anonymously by default) and reads investigations, results, links and scan progress directly, protected by row-level security. Changes arrive live.",
+    "Your browser starts a guest session on the Sherlock server (or signs in with an email link) and reads investigations, results, links and scan progress from it. Each account only sees its own cases. Changes arrive live.",
   ],
   [
     "Asking",
-    "Starting a search or answering a link question is a request to the gateway, a small FastAPI service. It checks who you are, applies rate limits and queues the work.",
+    "Starting a search or answering a link question is a request to the same server. It checks who you are, applies rate limits and queues the work.",
   ],
   [
     "Queueing",
-    "Work waits in a Postgres table. Workers pick jobs up one at a time, report progress while they run, and retry when something goes wrong.",
+    "Work waits in a Postgres table. Background workers inside the server pick jobs up one at a time, report progress while they run, and retry when something goes wrong.",
   ],
   [
     "Data sources",

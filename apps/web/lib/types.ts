@@ -204,7 +204,7 @@ export interface ModuleInfo {
   source_url: string | null;
 }
 
-/** `audit_log` row (supabase/schema_v1.sql). */
+/** `audit_log` row (db/migrations). */
 export interface AuditEntry {
   id: number;
   case_id: string | null;

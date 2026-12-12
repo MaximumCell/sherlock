@@ -7,8 +7,9 @@ Plain language by default; the **Advanced** switch (per browser) reveals data-so
 attempts, finding keys, rule ids and raw JSON. `/demo` runs a short guided tour.
 
 Pages are client-rendered data views behind a thin server shell:
-reads come straight from Supabase under row-level security (with Realtime), commands go to the
-gateway. No page ever waits on the gateway during render, so a sleeping scan service cannot break it.
+the browser talks only to the Sherlock server (`NEXT_PUBLIC_API_URL`): sign-in, reads, live updates
+(Server-Sent Events), uploads and commands all go through it. No page ever waits on the server during
+render, so an unreachable server cannot break a page load.
 
 ## Environment
 
@@ -16,13 +17,14 @@ Copy `.env.example` to `.env.local`.
 
 | Variable | Purpose |
 |---|---|
-| `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL (reads, auth, Realtime) |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anon key |
-| `NEXT_PUBLIC_API_URL` | Gateway base URL for commands (default `http://localhost:8000`) |
+| `NEXT_PUBLIC_API_URL` | Sherlock server base URL (default `http://localhost:8000`) |
+| `NEXT_PUBLIC_REQUIRE_SIGN_IN` | Searches need a signed-in account (default on; mirror of the server's `REQUIRE_SIGN_IN`) |
 | `NEXT_PUBLIC_FIXTURES` | `1` serves everything from the bundled fictional demo case |
-| `NEXT_PUBLIC_AUTH_PROVIDERS` | Optional. `google`, `github` or both (comma-separated) to show those sign-in buttons. Each must also be enabled in Supabase. Empty shows email sign-in only |
+| `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` | Fixture mode only: act like a deployment that requires sign-in |
 
-If the Supabase variables are missing the app shows a banner and falls back to fixture data.
+Without `NEXT_PUBLIC_FIXTURES` the app always runs live against the server. Sign-in is by email link
+only; a guest session is created on first use and upgraded in place when the link is opened.
+The session token lives in `localStorage` (`sherlock.session`).
 
 ## Scripts
 
@@ -44,9 +46,9 @@ NEXT_PUBLIC_FIXTURES=1 npm run dev
 Every screen then works with no backend. To run a second dev server next to one that is already
 running (Next allows one per build folder), give it its own folder:
 `NEXT_DIST_DIR=.next-demo NEXT_PUBLIC_FIXTURES=1 npx next dev -p 3417`. The data layer has one interface, `DataSource`
-(`lib/data/types.ts`), with two implementations: `lib/data/supabase.ts` (Supabase + gateway) and
+(`lib/data/types.ts`), with two implementations: `lib/data/live.ts` (the server API; `lib/data/sse.ts` is its event-stream client) and
 `lib/data/fixtures/` (in memory). The fixture source accepts every command, simulates job progress
-with timers and emits the same change events as Supabase Realtime, so the UI code path is identical.
+with timers and emits the same change events as the live stream, so the UI code path is identical.
 The `/demo` route always uses it, whatever the environment, and so does `/demo/admin`, the operator panel
 on invented visitors and searches (`lib/admin/demo-source.ts`).
 
@@ -70,8 +72,10 @@ reserved `.example` domains, RFC 5737 addresses. Fixture mode also scores exposu
 
 ## Gateway calls
 
-All from the browser with `Authorization: Bearer <Supabase access token>`, retried with backoff
-while the service wakes (a "Waking the scan service…" notice appears after 3 s).
+All from the browser with `Authorization: Bearer <session token>`, retried with backoff
+while the server is unreachable (a "Waking the scan service…" notice appears after 3 s).
+Reads (`GET /cases`, `/cases/{id}/findings|correlations|jobs|entities`, `/audit`), live updates
+(`GET /events`), uploads (`POST /uploads`, `GET /uploads/url`) and auth (`/auth/*`) use the same server.
 
 | Call | Used by |
 |---|---|
@@ -99,8 +103,8 @@ components/tour       first-run coach-mark tour of the demo
 components/admin      operator panel (/admin, /demo/admin): gate, tiles, chart, feed, visitors, sheet
 lib/admin             operator panel types, pure logic, gateway and demo (invented data) sources
 lib/types.ts          mirrors packages/core/sherlock_core/models.py
-lib/data              DataSource interface, Supabase and fixture implementations, gateway client
-lib/query             TanStack Query hooks, mutations and Realtime cache patching
+lib/data              DataSource interface, live (server API) and fixture implementations, gateway client
+lib/query             TanStack Query hooks, mutations and live-event cache patching
 lib/graph             graph model + deterministic radial layout
 lib/detect-target.ts  guesses the target type from free text (start screen chip)
 lib/case-progress.ts  scan progress, the three rail steps, status lines; also case-summary,

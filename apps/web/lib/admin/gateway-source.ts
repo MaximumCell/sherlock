@@ -1,6 +1,6 @@
 /**
  * `AdminSource` over the gateway's `/admin/*` routes. The tables behind them are readable
- * by the service key only; the browser never queries them through Supabase.
+ * by the service key only; the browser never queries them directly.
  */
 import { GatewayError, type GatewayRequest } from "../data/gateway";
 import {

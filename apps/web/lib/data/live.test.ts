@@ -148,7 +148,7 @@ describe("live session", () => {
     expect(description).toMatch(/did not respond/i);
   });
 
-  it("calls onResync on every reconnect of a case stream, not on the first open", async () => {
+  it("calls onResync on every open of a case stream, the first one included", async () => {
     let opens = 0;
     const fn = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -165,7 +165,7 @@ describe("live session", () => {
     await vi.waitFor(() => expect(opens).toBeGreaterThanOrEqual(2), { timeout: 4000 });
     stop();
     expect(onResync).toHaveBeenCalled();
-    expect(onResync.mock.calls.length).toBe(opens - 1);
+    expect(onResync.mock.calls.length).toBe(opens);
   });
 
   it("sends the email link request with redirect_to and reports email_sent", async () => {

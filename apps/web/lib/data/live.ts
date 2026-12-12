@@ -353,10 +353,9 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
           const event = toChangeEvent(data);
           if (event) onEvent(event);
         },
-        // events may have been missed while the stream was down
-        (reconnect) => {
-          if (reconnect) onResync?.();
-        },
+        // refetch on every open: rows may have changed between the first load and the subscription,
+        // or while the stream was down
+        () => onResync?.(),
       );
     },
 
@@ -364,10 +363,8 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
       return subscribe(
         "/events?scope=list",
         () => onChange(),
-        // events may have been missed while the stream was down
-        (reconnect) => {
-          if (reconnect) onChange();
-        },
+        // refetch on every open: changes may have been missed before or between connections
+        () => onChange(),
       );
     },
 

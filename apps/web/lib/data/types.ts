@@ -89,8 +89,8 @@ export interface DataSource {
 
   // live updates (Server-Sent Events)
   /**
-   * `onResync` fires each time the stream reconnects after a drop: events may have been missed
-   * meanwhile, so the caller should refetch what it shows.
+   * `onResync` fires each time the stream opens (first connect and every reconnect): rows may have
+   * changed before the subscription was live or while it was down, so the caller should refetch.
    */
   subscribeCase(
     caseId: string,

@@ -50,7 +50,7 @@ Everything the backend does runs in one process next to one Postgres, so there i
 
 - **Jobs still live in Postgres, not in memory.** The queues claim them with `FOR UPDATE SKIP LOCKED`, heartbeat while running, and retry up to three times. A job whose process crashed or restarted is requeued by the next claim, so the server can be restarted at any time.
 - **Live updates come from Postgres.** Row changes fire `NOTIFY`; the server listens once and streams them to browsers over Server-Sent Events.
-- **Sign-in is the server's own.** Anonymous sessions for browsing and the demo, an emailed magic link to sign in and search. Without SMTP configured the link is written to the server log.
+- **Sign-in is the server's own.** Anonymous sessions for browsing and the demo, email + password accounts to sign in and search (argon2id hashes, signed JWT bearer tokens, no email is sent). Set `JWT_SECRET`.
 - **Photos are files on disk** (`/data/media` in Docker), served through signed, expiring links.
 - **Every visitor is isolated.** A session only reads its own cases. Searches are limited per account (one unfinished search at a time, 3 per 10 minutes), per network (5 per 10 minutes, 30 a day, by hashed IP) and globally per day, and refused with a 503 while a queue is backed up.
 - **Each queue runs a few jobs at once.** Up to 3 jobs per queue (`WORKER_CONCURRENCY`; most wait on the network), never two memory-heavy ones (WhatsMyName, user-scanner) together in a queue, claimed round-robin across searches so one visitor's 19 jobs cannot hold up everyone else.
@@ -90,7 +90,7 @@ Requirements: [uv](https://docs.astral.sh/uv/) and Node 22. No Docker and no ext
 ```bash
 # 1. Backend (embedded Postgres in ./data/pg, server on http://localhost:8000)
 uv sync
-cp .env.example .env            # optional: module keys, ADMIN_EMAILS, SMTP_*
+cp .env.example .env            # optional: module keys, ADMIN_EMAILS, JWT_SECRET (the dev script has a default)
 uv run python scripts/dev_server.py
 
 # 2. Web app (second terminal)
@@ -99,7 +99,7 @@ cp .env.example .env.local      # NEXT_PUBLIC_API_URL=http://localhost:8000
 npm install && npm run dev
 ```
 
-Data (database and uploaded photos) stays in `./data` between runs; delete the folder to start fresh. Without SMTP, the sign-in link appears in the server's terminal output; paste it into the browser.
+Data (database and uploaded photos) stays in `./data` between runs; delete the folder to start fresh. Create an account in the app's sign-in dialog; the operator account is made with the CLI (see Operator panel).
 
 To look at the app with no backend at all:
 
@@ -130,7 +130,7 @@ These steps assume a Linux x86_64 VPS (for example a Contabo box at `77.216.240.
    cp .env.example .env
    python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # use for INTERNAL_SECRET (and one for POSTGRES_PASSWORD)
    ```
-   Fill in `.env`: `POSTGRES_PASSWORD`, `INTERNAL_SECRET`, `PUBLIC_BASE_URL` (the public https address of the API, e.g. `https://sherlock-api.77-216-240-154.sslip.io`), `FRONTEND_ORIGINS` (your Vercel URL), and `SMTP_*` if you want sign-in emails sent (Brevo and Resend have free SMTP tiers; without it the link is printed in `docker compose logs server`). Set `ADMIN_EMAILS` to your email for the operator panel.
+   Fill in `.env`: `POSTGRES_PASSWORD`, `INTERNAL_SECRET`, `PUBLIC_BASE_URL` (the public https address of the API, e.g. `https://sherlock-api.77-216-240-154.sslip.io`), `FRONTEND_ORIGINS` (your Vercel URL), `JWT_SECRET` (another `secrets.token_urlsafe(48)`; the server refuses to sign anyone in without it). Set `ADMIN_EMAILS` to your email for the operator panel.
 3. **Start it:**
    ```bash
    docker compose up -d --build
@@ -186,11 +186,13 @@ Preview it with invented data at `/demo/admin` (works in every mode), or run the
 To use it for real:
 
 1. Set `ADMIN_EMAILS` in the server's `.env` to your email (comma-separated for several) and restart the server.
-2. Sign in on the site with that email (magic link; only a verified email counts), then open the account menu: "Operator panel".
+2. Create the operator account on the server (it cannot be registered through the site): `docker compose exec server python -m gateway.manage create-user --email you@example.com --admin` (it asks for a password; add `--reset-password` to change it later; without Docker: `uv run python -m gateway.manage create-user ...`).
+3. Sign in on the site with that email and password, then open the account menu: "Operator panel".
 
 | Variable | Where | Purpose |
 |---|---|---|
-| `ADMIN_EMAILS` | server | Comma-separated operator emails (confirmed sign-in). Empty: nobody can open `/admin`. |
+| `ADMIN_EMAILS` | server | Comma-separated operator emails (signed-in accounts). Empty: nobody can open `/admin`. |
+| `JWT_SECRET` | server | Signs the sign-in tokens. Required. `SESSION_DAYS_USER` (30) and `SESSION_DAYS_ANON` (365) set token lifetimes. |
 | `INTERNAL_SECRET` | server | Also the key of the origin hash. |
 | `REQUIRE_SIGN_IN` | server | `true` (default): searching needs a signed-in account. `false` lets anonymous sessions search again (name search always needs an account). Mirror it in the web app with `NEXT_PUBLIC_REQUIRE_SIGN_IN`. |
 | `SEARCHES_PER_SESSION_PER_10M`, `SEARCHES_PER_ORIGIN_PER_10M`, `SEARCHES_PER_ORIGIN_PER_DAY` | server | Burst and per-network limits (3, 5, 30). The operator is exempt. |

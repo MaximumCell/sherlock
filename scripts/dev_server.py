@@ -30,6 +30,7 @@ def main() -> int:
     try:
         os.environ["DATABASE_URL"] = server.get_uri()               # always the embedded one
         os.environ.setdefault("INTERNAL_SECRET", "dev-secret-change-me")
+        os.environ.setdefault("JWT_SECRET", "dev-jwt-secret-change-me-0123456789abcdef")   # dev only
         os.environ.setdefault("PUBLIC_BASE_URL", "http://localhost:8000")
         os.environ.setdefault("MEDIA_DIR", str(ROOT / "data" / "media"))
         print(f"Postgres: {pg_dir}   Server: http://localhost:8000   (Ctrl-C to stop)", flush=True)

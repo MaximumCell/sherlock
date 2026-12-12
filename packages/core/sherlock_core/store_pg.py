@@ -43,7 +43,7 @@ _JSONB = {
     "audit_log": {"detail"},
     "app_settings": {"value"},
 }
-_USER_FIELDS = ("email", "email_verified_at", "is_anonymous")
+_USER_FIELDS = ("email", "password_hash", "email_verified_at", "is_anonymous")
 
 
 def _clean(row: Row) -> Row:
@@ -480,9 +480,10 @@ class PostgresStore(Store):
         row = self._one("select count(*) as n from jobs where status in ('queued', 'running')")
         return int(row["n"]) if row else 0
 
-    # ---- accounts and sessions
-    def create_user(self, *, email=None, anonymous=True):
-        row = self._insert("users", {"email": email.strip().lower() if email else None, "is_anonymous": anonymous})
+    # ---- accounts
+    def create_user(self, *, email=None, anonymous=True, password_hash=None):
+        row = self._insert("users", {"email": email.strip().lower() if email else None, "is_anonymous": anonymous,
+                                     "password_hash": password_hash})
         assert row is not None
         return row
 
@@ -502,35 +503,6 @@ class PostgresStore(Store):
         if fields.get("email"):
             fields["email"] = fields["email"].strip().lower()
         return self._update("users", "id", user_id, fields)
-
-    def create_auth_session(self, user_id, token_hash, expires_at):
-        row = self._insert("auth_sessions", {"token_hash": token_hash, "user_id": user_id, "expires_at": expires_at})
-        assert row is not None
-        return row
-
-    def get_auth_session(self, token_hash):
-        return self._one(
-            "select s.user_id, u.is_anonymous, u.email, u.email_verified_at, s.expires_at "
-            "from auth_sessions s join users u on u.id = s.user_id "
-            "where s.token_hash = %s and s.expires_at > now()", [token_hash])
-
-    def touch_auth_session(self, token_hash):
-        with self.pool.connection() as conn:
-            conn.execute("update auth_sessions set last_used_at = now() where token_hash = %s", [token_hash])
-
-    def delete_auth_session(self, token_hash):
-        with self.pool.connection() as conn:
-            conn.execute("delete from auth_sessions where token_hash = %s", [token_hash])
-
-    def create_login_token(self, token_hash, email, upgrade_user_id, expires_at):
-        row = self._insert("login_tokens", {"token_hash": token_hash, "email": email.strip().lower(),
-                                            "upgrade_user_id": upgrade_user_id, "expires_at": expires_at})
-        assert row is not None
-        return row
-
-    def consume_login_token(self, token_hash):
-        return self._one("update login_tokens set used_at = now() "
-                         "where token_hash = %s and used_at is null and expires_at > now() returning *", [token_hash])
 
     def reassign_cases(self, from_user_id, to_user_id):
         if not (_is_uuid(from_user_id) and _is_uuid(to_user_id)):

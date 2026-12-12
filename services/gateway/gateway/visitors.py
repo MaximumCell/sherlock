@@ -75,7 +75,7 @@ def get_origin(request: Request) -> Origin:
 def _touch(principal: Principal, origin: Origin) -> None:
     try:
         get_store().touch_session(principal.user_id, is_anonymous=principal.is_anonymous,
-                                  email=principal.email if principal.email_verified else None,
+                                  email=principal.email,
                                   ip_hash=origin.ip_hash, country=origin.country, user_agent=origin.user_agent)
     except Exception as e:  # monitoring must never break a command (e.g. 0002_admin.sql not applied yet)
         log.warning("visitor touch failed: %s", type(e).__name__)

@@ -192,30 +192,19 @@ class Store:
         """Number of queued or running jobs."""
         raise NotImplementedError
 
-    # ---- accounts and sessions (our own auth; only the sha256 of a token is ever stored)
-    def create_user(self, *, email: str | None = None, anonymous: bool = True) -> Row:
-        """A new user (email stored lower-case). Returns `{id, email, email_verified_at, is_anonymous, created_at}`."""
+    # ---- accounts (our own auth: email + password, JWT bearer tokens; see gateway/auth.py)
+    def create_user(self, *, email: str | None = None, anonymous: bool = True,
+                    password_hash: str | None = None) -> Row:
+        """A new user (email stored lower-case). Returns `{id, email, password_hash, email_verified_at,
+        is_anonymous, created_at}`."""
         raise NotImplementedError
     def get_user(self, user_id: str) -> Row | None: raise NotImplementedError
     def get_user_by_email(self, email: str) -> Row | None:
-        """Case-insensitive lookup."""
+        """Case-insensitive lookup (the row includes `password_hash`)."""
         raise NotImplementedError
     def update_user(self, user_id: str, fields: Row) -> Row | None:
-        """Update `email` (lower-cased), `email_verified_at` and/or `is_anonymous`. Returns the row."""
-        raise NotImplementedError
-    def create_auth_session(self, user_id: str, token_hash: str, expires_at: datetime | str) -> Row: raise NotImplementedError
-    def get_auth_session(self, token_hash: str) -> Row | None:
-        """`{user_id, is_anonymous, email, email_verified_at, expires_at}`, or None when the session is
-        missing or already expired."""
-        raise NotImplementedError
-    def touch_auth_session(self, token_hash: str) -> None:
-        """Set `last_used_at` to now."""
-        raise NotImplementedError
-    def delete_auth_session(self, token_hash: str) -> None: raise NotImplementedError
-    def create_login_token(self, token_hash: str, email: str, upgrade_user_id: str | None,
-                           expires_at: datetime | str) -> Row: raise NotImplementedError
-    def consume_login_token(self, token_hash: str) -> Row | None:
-        """Atomically mark a login token used and return it; None when it is missing, used or expired."""
+        """Update `email` (lower-cased), `password_hash`, `email_verified_at` and/or `is_anonymous`.
+        Returns the row."""
         raise NotImplementedError
     def reassign_cases(self, from_user_id: str, to_user_id: str) -> int:
         """Move every case owned by `from_user_id` to `to_user_id`. Returns how many moved."""
@@ -377,8 +366,6 @@ class MemoryStore(Store):
         self.settings: dict[str, Row] = {}
         self.objects: dict[tuple[str, str], bytes] = {}   # (bucket, path) -> bytes
         self.users: dict[str, Row] = {}
-        self.auth_sessions: dict[str, Row] = {}
-        self.login_tokens: dict[str, Row] = {}
         self._purged = 0
         self.stale_seconds = config.JOB_STALE_SECONDS
 
@@ -728,17 +715,17 @@ class MemoryStore(Store):
     def count_active_jobs(self):
         return sum(1 for j in self.jobs.values() if j["status"] in ("queued", "running"))
 
-    # ---- accounts and sessions
+    # ---- accounts
     @staticmethod
     def _iso(value: datetime | str) -> str:
         return value.isoformat() if isinstance(value, datetime) else str(value)
 
-    def create_user(self, *, email=None, anonymous=True):
+    def create_user(self, *, email=None, anonymous=True, password_hash=None):
         email = email.strip().lower() if email else None
         if email and self.get_user_by_email(email):
             raise ValueError("email already registered")
-        row = {"id": self._id(), "email": email, "email_verified_at": None, "is_anonymous": anonymous,
-               "created_at": now_iso()}
+        row = {"id": self._id(), "email": email, "password_hash": password_hash, "email_verified_at": None,
+               "is_anonymous": anonymous, "created_at": now_iso()}
         self.users[row["id"]] = row
         return copy.deepcopy(row)
 
@@ -753,7 +740,7 @@ class MemoryStore(Store):
         u = self.users.get(user_id)
         if u is None:
             return None
-        fields = {k: v for k, v in fields.items() if k in ("email", "email_verified_at", "is_anonymous")}
+        fields = {k: v for k, v in fields.items() if k in ("email", "password_hash", "email_verified_at", "is_anonymous")}
         if fields.get("email"):
             fields["email"] = fields["email"].strip().lower()
             other = self.get_user_by_email(fields["email"])
@@ -763,42 +750,6 @@ class MemoryStore(Store):
             fields["email_verified_at"] = self._iso(fields["email_verified_at"])
         u.update(fields)
         return copy.deepcopy(u)
-
-    def create_auth_session(self, user_id, token_hash, expires_at):
-        row = {"token_hash": token_hash, "user_id": user_id, "created_at": now_iso(),
-               "expires_at": self._iso(expires_at), "last_used_at": None}
-        self.auth_sessions[token_hash] = row
-        return copy.deepcopy(row)
-
-    def get_auth_session(self, token_hash):
-        sess = self.auth_sessions.get(token_hash)
-        if sess is None or datetime.fromisoformat(sess["expires_at"]) <= datetime.now(UTC):
-            return None
-        user = self.users.get(sess["user_id"])
-        if user is None:
-            return None
-        return {"user_id": user["id"], "is_anonymous": user["is_anonymous"], "email": user["email"],
-                "email_verified_at": user["email_verified_at"], "expires_at": sess["expires_at"]}
-
-    def touch_auth_session(self, token_hash):
-        if token_hash in self.auth_sessions:
-            self.auth_sessions[token_hash]["last_used_at"] = now_iso()
-
-    def delete_auth_session(self, token_hash):
-        self.auth_sessions.pop(token_hash, None)
-
-    def create_login_token(self, token_hash, email, upgrade_user_id, expires_at):
-        row = {"token_hash": token_hash, "email": email.strip().lower(), "upgrade_user_id": upgrade_user_id,
-               "created_at": now_iso(), "expires_at": self._iso(expires_at), "used_at": None}
-        self.login_tokens[token_hash] = row
-        return copy.deepcopy(row)
-
-    def consume_login_token(self, token_hash):
-        row = self.login_tokens.get(token_hash)
-        if row is None or row["used_at"] is not None or datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
-            return None
-        row["used_at"] = now_iso()
-        return copy.deepcopy(row)
 
     def reassign_cases(self, from_user_id, to_user_id):
         moved = [c for c in self.cases.values() if c["owner_id"] == from_user_id]

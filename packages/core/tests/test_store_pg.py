@@ -1,7 +1,6 @@
 """PostgresStore against a real Postgres (see conftest.py), the migration runner and LocalObjectStorage."""
 from __future__ import annotations
 
-import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -64,7 +63,7 @@ def test_migration_runner_is_idempotent_and_ordered(pg_dsn):
         with psycopg.connect(dsn) as conn:
             versions = [r[0] for r in conn.execute("select version from schema_migrations order by version")]
             assert versions == [p.stem for p in migration_files()]
-            assert conn.execute("select to_regclass('public.login_tokens')").fetchone()[0] is not None
+            assert conn.execute("select to_regclass('public.login_tokens')").fetchone()[0] is None
     finally:
         with psycopg.connect(pg_dsn, autocommit=True) as conn:
             conn.execute(f'drop database "{name}" with (force)')
@@ -419,59 +418,44 @@ def test_users(pg_store):
     assert s.update_user(str(uuid.uuid4()), {"email": "q@q.q"}) is None
 
 
-def test_auth_sessions(pg_store):
+def test_password_hash_round_trip(pg_store):
     s = pg_store
-    u = s.create_user()
-    h = _hash()
-    s.create_auth_session(u["id"], h, datetime.now(UTC) + timedelta(days=1))
-    got = s.get_auth_session(h)
-    assert got["user_id"] == u["id"] and got["is_anonymous"] is True and got["email"] is None
-    assert set(got) == {"user_id", "is_anonymous", "email", "email_verified_at", "expires_at"}
-    s.touch_auth_session(h)
-    with s.pool.connection() as conn:
-        assert conn.execute("select last_used_at from auth_sessions where token_hash = %s", [h]).fetchone()["last_used_at"]
-    expired = _hash()
-    s.create_auth_session(u["id"], expired, (datetime.now(UTC) - timedelta(seconds=1)).isoformat())
-    assert s.get_auth_session(expired) is None and s.get_auth_session("missing") is None
-    s.delete_auth_session(h)
-    assert s.get_auth_session(h) is None
+    u = s.create_user(email="Pw@Example.com", anonymous=False, password_hash="$argon2id$x")
+    assert u["password_hash"] == "$argon2id$x"
+    assert s.get_user_by_email("pw@example.com")["password_hash"] == "$argon2id$x"
+    assert s.create_user()["password_hash"] is None
+    assert s.update_user(u["id"], {"password_hash": "$argon2id$y"})["password_hash"] == "$argon2id$y"
+    assert s.get_user(u["id"])["password_hash"] == "$argon2id$y"
 
 
-def test_consume_login_token_is_single_use_and_expires(pg_store):
-    s = pg_store
-    u = s.create_user()
-    ok, old = _hash(), _hash()
-    s.create_login_token(ok, "A@B.co", u["id"], datetime.now(UTC) + timedelta(minutes=15))
-    s.create_login_token(old, "a@b.co", None, datetime.now(UTC) - timedelta(seconds=1))
-    first = s.consume_login_token(ok)
-    assert first["email"] == "a@b.co" and first["upgrade_user_id"] == u["id"] and first["used_at"]
-    assert s.consume_login_token(ok) is None
-    assert s.consume_login_token(old) is None and s.consume_login_token("missing") is None
-
-
-def test_consume_login_token_is_atomic_under_races(pg_store):
-    s = pg_store
-    h = _hash()
-    s.create_login_token(h, "a@b.co", None, datetime.now(UTC) + timedelta(minutes=5))
-    results: list = []
-    threads = [threading.Thread(target=lambda: results.append(s.consume_login_token(h))) for _ in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert sum(1 for r in results if r) == 1
-
-
-def test_deleting_a_user_drops_sessions_and_nulls_login_token_upgrade(pg_store):
-    s = pg_store
-    u = s.create_user()
-    h, t = _hash(), _hash()
-    s.create_auth_session(u["id"], h, datetime.now(UTC) + timedelta(days=1))
-    s.create_login_token(t, "a@b.co", u["id"], datetime.now(UTC) + timedelta(days=1))
-    with s.pool.connection() as conn:
-        conn.execute("delete from users where id = %s", [u["id"]])
-    assert s.get_auth_session(h) is None
-    assert s.consume_login_token(t)["upgrade_user_id"] is None
+def test_migration_0002_applies_on_top_of_0001_and_is_idempotent(pg_dsn):
+    name = f"sherlock_mig_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn:
+        conn.execute(f'create database "{name}"')
+    dsn = psycopg.conninfo.make_conninfo(**{**psycopg.conninfo.conninfo_to_dict(pg_dsn), "dbname": name})
+    try:
+        files = {p.stem: p for p in migration_files()}
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("create table schema_migrations (version text primary key, "
+                         "applied_at timestamptz not null default now())")
+            conn.execute(files["0001_init"].read_text(encoding="utf-8"))
+            conn.execute("insert into schema_migrations (version) values ('0001_init')")
+            u = conn.execute("insert into users (email, is_anonymous) values ('a@b.co', false) returning id").fetchone()[0]
+            conn.execute("insert into auth_sessions (token_hash, user_id, expires_at) "
+                         "values ('h', %s, now() + interval '1 day')", [u])
+        applied = migrate(dsn)
+        assert applied[0] == "0002_password_auth"
+        sql = files["0002_password_auth"].read_text(encoding="utf-8")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)                                   # running it again is harmless
+            assert conn.execute("select to_regclass('public.auth_sessions')").fetchone()[0] is None
+            assert conn.execute("select to_regclass('public.login_tokens')").fetchone()[0] is None
+            row = conn.execute("select email, password_hash from users where id = %s", [u]).fetchone()
+            assert row == ("a@b.co", None)
+        assert migrate(dsn) == []
+    finally:
+        with psycopg.connect(pg_dsn, autocommit=True) as conn:
+            conn.execute(f'drop database "{name}" with (force)')
 
 
 def test_reassign_cases(pg_store):

@@ -11,7 +11,7 @@ def auth(who):
     return {"Authorization": f"Bearer {who}"}
 
 
-USER, OTHER_USER, ADMIN = auth("user"), auth("unverified"), auth("admin")
+USER, OTHER_USER, ADMIN = auth("user"), auth("member"), auth("admin")
 USER_ID = "00000000-0000-4000-8000-00000000000b"
 
 

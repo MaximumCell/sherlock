@@ -93,24 +93,15 @@ def test_sync_correlations_initial_status_memory():
 
 
 # ----------------------------------------------------------------------------- accounts and read helpers (MemoryStore)
-def test_memory_accounts_and_sessions():
-    from datetime import UTC, datetime, timedelta
+def test_memory_accounts():
     s = MemoryStore()
     u = s.create_user(email="A@B.co", anonymous=False)
     assert u["email"] == "a@b.co" and s.get_user_by_email("a@B.CO")["id"] == u["id"]
     anon = s.create_user()
-    s.create_auth_session(anon["id"], "h1", datetime.now(UTC) + timedelta(days=1))
-    s.create_auth_session(anon["id"], "h2", datetime.now(UTC) - timedelta(days=1))
-    assert s.get_auth_session("h1")["user_id"] == anon["id"] and s.get_auth_session("h2") is None
-    s.touch_auth_session("h1")
-    s.delete_auth_session("h1")
-    assert s.get_auth_session("h1") is None
-    s.update_user(anon["id"], {"email": "n@x.io", "is_anonymous": False})
-    assert s.get_user(anon["id"])["is_anonymous"] is False
-    s.create_login_token("t1", "A@B.co", anon["id"], datetime.now(UTC) + timedelta(minutes=5))
-    s.create_login_token("t2", "a@b.co", None, datetime.now(UTC) - timedelta(minutes=5))
-    assert s.consume_login_token("t1")["email"] == "a@b.co" and s.consume_login_token("t1") is None
-    assert s.consume_login_token("t2") is None
+    assert anon["password_hash"] is None
+    s.update_user(anon["id"], {"email": "n@x.io", "is_anonymous": False, "password_hash": "h"})
+    assert s.get_user(anon["id"])["is_anonymous"] is False and s.get_user_by_email("n@x.io")["password_hash"] == "h"
+    assert s.create_user(email="p@x.io", anonymous=False, password_hash="h2")["password_hash"] == "h2"
     c = s.create_case([], owner_id=anon["id"])
     assert s.reassign_cases(anon["id"], u["id"]) == 1 and s.get_case(c["id"])["owner_id"] == u["id"]
 

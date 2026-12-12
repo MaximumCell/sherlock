@@ -14,14 +14,11 @@ from sherlock_core.store import MemoryStore, set_store
 
 TOKENS = {
     "anon": Principal("00000000-0000-4000-8000-00000000000a", is_anonymous=True),
-    "user": Principal("00000000-0000-4000-8000-00000000000b", is_anonymous=False,
-                      email="kit@example.com", email_verified=True),
+    "user": Principal("00000000-0000-4000-8000-00000000000b", is_anonymous=False, email="kit@example.com"),
     "other": Principal("00000000-0000-4000-8000-00000000000c", is_anonymous=True),
-    "admin": Principal("00000000-0000-4000-8000-0000000000ad", is_anonymous=False,
-                       email="Operator@Example.com", email_verified=True),
-    # the operator's address on an account whose email was never confirmed: not an operator
-    "unverified": Principal("00000000-0000-4000-8000-0000000000ae", is_anonymous=False,
-                            email="operator@example.com", email_verified=False),
+    "admin": Principal("00000000-0000-4000-8000-0000000000ad", is_anonymous=False, email="Operator@Example.com"),
+    # a second signed-in account that is not an operator
+    "member": Principal("00000000-0000-4000-8000-0000000000ae", is_anonymous=False, email="member@example.com"),
 }
 ADMIN_EMAILS = frozenset({"operator@example.com"})
 

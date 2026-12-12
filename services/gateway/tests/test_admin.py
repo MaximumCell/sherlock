@@ -38,7 +38,7 @@ def distinct_origins(monkeypatch):
 
 
 # ----------------------------------------------------------------------------- guard
-@pytest.mark.parametrize("who", [None, "anon", "user", "other", "unverified", "nope"])
+@pytest.mark.parametrize("who", [None, "anon", "user", "other", "member", "nope"])
 def test_everyone_but_the_operator_gets_a_plain_404(client, store, who):
     headers = {"Authorization": f"Bearer {who}"} if who else {}
     store.touch_session(ANON, is_anonymous=True)

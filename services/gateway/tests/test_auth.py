@@ -1,29 +1,31 @@
-"""Our own sign-in: anonymous sessions, email magic links, logout. Real token verifier, MemoryStore."""
-import logging
-import re
+"""Our own sign-in: anonymous sessions, email + password accounts, JWT tokens. Real verifier, MemoryStore."""
 from datetime import UTC, datetime, timedelta
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
-from gateway import auth, mailer
-from gateway.auth import Principal, hash_token
+from gateway import auth, manage
+from gateway.auth import Principal
 from gateway.main import create_app
-from gateway.routers import auth as auth_routes
+from gateway.passwords import hash_password
 from gateway.routers.cases import get_llm_client
+from gateway.service import is_operator
 from gateway.visitors import reset_touch_cache
 from gateway.wake import get_waker
 from sherlock_core import config
 
-FRONT = "https://sherlock.example"
+SECRET = "test-jwt-secret-with-enough-length-0123456789"
+PASSWORD = "correct horse battery"
 
 
 @pytest.fixture
 def real(store, llm, monkeypatch):
     """A client that uses the real token verifier (no fake tokens)."""
-    monkeypatch.setattr(config, "FRONTEND_ORIGINS", [FRONT])
+    monkeypatch.setattr(config, "FRONTEND_ORIGINS", ["https://sherlock.example"])
     monkeypatch.setattr(config, "INTERNAL_SECRET", "test-secret")
     monkeypatch.setattr(config, "DATABASE_URL", "")
-    monkeypatch.setattr(config, "SMTP_HOST", "")
+    monkeypatch.setattr(config, "JWT_SECRET", SECRET)
+    monkeypatch.setattr(config, "ADMIN_EMAILS", frozenset({"operator@example.com"}))
     monkeypatch.setattr(auth, "_cache", {})
     reset_touch_cache()
     app = create_app()
@@ -47,18 +49,21 @@ def anon(client):
     return r.json()
 
 
-def request_link(client, caplog, email="Kit@Example.com", token=None, redirect=FRONT + "/app"):
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="sherlock.gateway.mailer"):
-        r = client.post("/auth/email", json={"email": email, "redirect_to": redirect},
-                        headers=bearer(token) if token else {})
-    assert r.status_code == 202 and r.json() == {"sent": True}, r.text
-    (rec,) = [m for m in caplog.messages if m.startswith("magic link for")]
-    return rec
+def register(client, email="Kit@Example.com", password=PASSWORD, token=None):
+    return client.post("/auth/register", json={"email": email, "password": password},
+                       headers=bearer(token) if token else {})
 
 
-def token_of(log_line):
-    return re.search(r"login_token=([\w-]+)", log_line).group(1)
+def login(client, email="kit@example.com", password=PASSWORD, token=None):
+    return client.post("/auth/login", json={"email": email, "password": password},
+                       headers=bearer(token) if token else {})
+
+
+def make_case(client, token):
+    r = client.post("/cases", headers=bearer(token),
+                    json={"identifiers": [{"type": "username", "value": "octocat"}], "scan": False})
+    assert r.status_code == 201, r.text
+    return r.json()["case"]
 
 
 # ----------------------------------------------------------------------------- anonymous
@@ -70,19 +75,21 @@ def test_anonymous_session_works_with_me(real):
     assert me.json() == {"id": body["user"]["id"], "anonymous": True, "email": None}
 
 
-def test_only_the_hash_of_a_token_is_stored(real, store):
-    body = anon(real)
-    assert hash_token(body["token"]) in store.auth_sessions
-    assert body["token"] not in str(store.auth_sessions)
+def test_tokens_are_jwts_with_the_documented_claims(real, monkeypatch):
+    monkeypatch.setattr(config, "SESSION_DAYS_USER", 5)
+    a = anon(real)
+    claims = jwt.decode(a["token"], SECRET, algorithms=["HS256"])
+    assert claims["sub"] == a["user"]["id"] and claims["anon"] is True and claims["email"] is None
+    assert timedelta(days=364) < datetime.fromtimestamp(claims["exp"], UTC) - datetime.now(UTC) <= timedelta(days=365, minutes=1)
+    out = register(real).json()
+    claims = jwt.decode(out["token"], SECRET, algorithms=["HS256"])
+    assert claims["anon"] is False and claims["email"] == "kit@example.com" and claims["iat"]
+    assert timedelta(days=4, hours=23) < datetime.fromtimestamp(claims["exp"], UTC) - datetime.now(UTC) <= timedelta(days=5, minutes=1)
 
 
-def test_me_needs_a_valid_session(real, store):
+def test_me_needs_a_valid_token(real):
     assert real.get("/auth/me").status_code == 401
     assert real.get("/auth/me", headers=bearer("nope")).status_code == 401
-    token = anon(real)["token"]
-    store.auth_sessions[hash_token(token)]["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
-    auth._cache.clear()
-    assert real.get("/auth/me", headers=bearer(token)).status_code == 401
 
 
 def test_anonymous_sessions_are_rate_limited_per_origin(real):
@@ -90,199 +97,263 @@ def test_anonymous_sessions_are_rate_limited_per_origin(real):
     assert codes[:20] == [201] * 20 and codes[20] == 429
 
 
-# ----------------------------------------------------------------------------- email link
-def test_anonymous_user_is_upgraded_in_place(real, caplog, store):
+# ----------------------------------------------------------------------------- register
+def test_register_upgrades_the_anonymous_user_in_place(real, store):
     s = anon(real)
-    case = real.post("/cases", headers=bearer(s["token"]),
-                     json={"identifiers": [{"type": "username", "value": "octocat"}], "scan": False}).json()["case"]
-    line = request_link(real, caplog, token=s["token"])
-    assert line.startswith("magic link for kit@example.com: " + FRONT + "/app?login_token=")
-    r = real.post("/auth/verify", json={"login_token": token_of(line)})
-    assert r.status_code == 200, r.text
+    case = make_case(real, s["token"])
+    r = register(real, token=s["token"])
+    assert r.status_code == 201, r.text
     out = r.json()
     assert out["user"] == {"id": s["user"]["id"], "anonymous": False, "email": "kit@example.com"}
-    me = real.get("/auth/me", headers=bearer(out["token"])).json()
-    assert me["id"] == s["user"]["id"] and me["anonymous"] is False
+    assert real.get("/auth/me", headers=bearer(out["token"])).json() == {
+        "id": s["user"]["id"], "anonymous": False, "email": "kit@example.com"}
     assert store.get_case(case["id"])["owner_id"] == s["user"]["id"]
     user = store.get_user(s["user"]["id"])
-    assert user["email_verified_at"] and user["is_anonymous"] is False
+    assert user["is_anonymous"] is False and user["password_hash"].startswith("$argon2id$")
+    assert PASSWORD not in str(user)
+    # the old anonymous token now resolves to the account
+    assert real.get("/auth/me", headers=bearer(s["token"])).json()["anonymous"] is False
 
 
-def test_verify_for_an_existing_email_reassigns_cases(real, caplog, store):
-    owner = real.post("/auth/anonymous").json()
-    existing = store.create_user(email="kit@example.com", anonymous=False)
-    guest = anon(real)
-    case = real.post("/cases", headers=bearer(guest["token"]),
-                     json={"identifiers": [{"type": "username", "value": "octocat"}], "scan": False}).json()["case"]
-    line = request_link(real, caplog, token=guest["token"])
-    out = real.post("/auth/verify", json={"login_token": token_of(line)}).json()
-    assert out["user"]["id"] == existing["id"] != guest["user"]["id"]
-    assert store.get_case(case["id"])["owner_id"] == existing["id"]
-    assert store.get_user(existing["id"])["email_verified_at"]
-    assert owner["user"]["id"] != existing["id"]
-
-
-def test_verify_without_a_session_creates_a_verified_user(real, caplog, store):
-    line = request_link(real, caplog, email="new@example.com")
-    out = real.post("/auth/verify", json={"login_token": token_of(line)}).json()
+def test_register_without_a_session_creates_an_account(real, store):
+    out = register(real).json()
     user = store.get_user(out["user"]["id"])
-    assert user["email"] == "new@example.com" and user["is_anonymous"] is False and user["email_verified_at"]
-    principal = real.get("/auth/me", headers=bearer(out["token"])).json()
-    assert principal["email"] == "new@example.com"
+    assert user["email"] == "kit@example.com" and user["is_anonymous"] is False
 
 
-def test_a_login_token_works_once(real, caplog):
-    token = token_of(request_link(real, caplog))
-    assert real.post("/auth/verify", json={"login_token": token}).status_code == 200
-    again = real.post("/auth/verify", json={"login_token": token})
-    assert again.status_code == 400
-    assert again.json()["detail"] == "This sign-in link has expired or was already used."
+def test_register_twice_is_a_409(real):
+    assert register(real).status_code == 201
+    r = register(real, email="KIT@example.com")
+    assert r.status_code == 409 and r.json()["detail"] == "An account with this email already exists."
 
 
-def test_expired_and_unknown_login_tokens_are_refused(real, caplog, store):
-    token = token_of(request_link(real, caplog))
-    store.login_tokens[hash_token(token)]["expires_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-    assert real.post("/auth/verify", json={"login_token": token}).status_code == 400
-    assert real.post("/auth/verify", json={"login_token": "made-up"}).status_code == 400
-
-
-def test_session_lifetimes_follow_the_config(real, caplog, store, monkeypatch):
-    monkeypatch.setattr(config, "SESSION_DAYS_ANON", 2)
-    monkeypatch.setattr(config, "SESSION_DAYS_USER", 5)
-    s = anon(real)
-    exp = datetime.fromisoformat(store.auth_sessions[hash_token(s["token"])]["expires_at"])
-    assert timedelta(days=1, hours=23) < exp - datetime.now(UTC) < timedelta(days=2, minutes=1)
-    out = real.post("/auth/verify", json={"login_token": token_of(request_link(real, caplog))}).json()
-    exp = datetime.fromisoformat(store.auth_sessions[hash_token(out["token"])]["expires_at"])
-    assert timedelta(days=4, hours=23) < exp - datetime.now(UTC) < timedelta(days=5, minutes=1)
-
-
-# ----------------------------------------------------------------------------- logout
-def test_logout_invalidates_the_session_even_when_cached(real):
-    token = anon(real)["token"]
-    assert real.get("/auth/me", headers=bearer(token)).status_code == 200      # now cached
-    assert real.post("/auth/logout", headers=bearer(token)).status_code == 204
-    assert real.get("/auth/me", headers=bearer(token)).status_code == 401
-    assert real.post("/auth/logout", headers=bearer(token)).status_code == 204   # idempotent
-    assert real.post("/auth/logout").status_code == 204
-
-
-# ----------------------------------------------------------------------------- redirect and limits
-@pytest.mark.parametrize("redirect", [
-    "https://evil.example/app", "https://sherlock.example.evil.com/", "http://sherlock.example/",
-    "javascript:alert(1)", "", "//sherlock.example/app",
+@pytest.mark.parametrize("email, password, message", [
+    ("", PASSWORD, "Enter a valid email address."),
+    ("nope", PASSWORD, "Enter a valid email address."),
+    ("a@b", PASSWORD, "Enter a valid email address."),
+    ("kit@example.com", "short", "Password must be 8 to 128 characters."),
+    ("kit@example.com", "x" * 129, "Password must be 8 to 128 characters."),
+    ("kit@example.com", "", "Password must be 8 to 128 characters."),
 ])
-def test_redirect_to_must_be_an_allowed_origin(real, redirect):
-    r = real.post("/auth/email", json={"email": "kit@example.com", "redirect_to": redirect})
-    assert r.status_code == 400
+def test_register_validates_input(real, email, password, message):
+    r = register(real, email=email, password=password)
+    assert r.status_code == 400 and r.json()["detail"] == message
 
 
-@pytest.mark.parametrize("redirect, expected", [
-    (FRONT, FRONT + "?login_token="),
-    (FRONT + "/", FRONT + "/?login_token="),
-    (FRONT + "/in?next=%2Fcases", FRONT + "/in?next=%2Fcases&login_token="),
-    ("http://localhost:3000/x", "http://localhost:3000/x?login_token="),
-    ("http://127.0.0.1:3000", "http://127.0.0.1:3000?login_token="),
-])
-def test_allowed_redirects_and_link_shape(real, caplog, redirect, expected):
-    line = request_link(real, caplog, redirect=redirect)
-    assert expected in line
+def test_password_length_limits_are_inclusive(real):
+    assert register(real, email="a@example.com", password="x" * 8).status_code == 201
+    assert register(real, email="b@example.com", password="x" * 128).status_code == 201
 
 
-def test_bad_email_is_rejected(real):
-    for email in ("", "nope", "a@b", "two@@example.com"):
-        assert real.post("/auth/email", json={"email": email, "redirect_to": FRONT}).status_code == 400
+def test_admin_emails_cannot_register(real, store):
+    r = register(real, email="Operator@Example.com")
+    assert r.status_code == 403 and r.json()["detail"] == "This account is created on the server."
+    assert store.get_user_by_email("operator@example.com") is None
 
 
-def test_email_requests_are_rate_limited_per_address(real, caplog):
-    for _ in range(5):
-        request_link(real, caplog)
-    r = real.post("/auth/email", json={"email": "kit@example.com", "redirect_to": FRONT})
-    assert r.status_code == 429
-    assert real.post("/auth/email", json={"email": "other@example.com", "redirect_to": FRONT}).status_code == 202
+def test_registrations_are_rate_limited_per_origin(real):
+    codes = [register(real, email=f"u{i}@example.com").status_code for i in range(11)]
+    assert codes[:10] == [201] * 10 and codes[10] == 429
 
 
-def test_a_mail_outage_does_not_change_the_answer(real, monkeypatch):
-    monkeypatch.setattr(config, "SMTP_HOST", "smtp.invalid")
-
-    def boom(msg):
-        raise OSError("down")
-
-    monkeypatch.setattr(mailer, "_send", boom)
-    r = real.post("/auth/email", json={"email": "kit@example.com", "redirect_to": FRONT})
-    assert r.status_code == 202 and r.json() == {"sent": True}
+# ----------------------------------------------------------------------------- login
+def test_login_returns_a_token_for_the_account(real):
+    uid = register(real).json()["user"]["id"]
+    r = login(real, email="KIT@example.com")
+    assert r.status_code == 200
+    assert r.json()["user"] == {"id": uid, "anonymous": False, "email": "kit@example.com"}
+    assert real.get("/auth/me", headers=bearer(r.json()["token"])).json()["email"] == "kit@example.com"
 
 
-def test_mailer_sends_through_smtp_with_starttls(monkeypatch):
+def test_wrong_password_and_unknown_email_look_the_same(real):
+    register(real)
+    wrong = login(real, password="not the password")
+    unknown = login(real, email="nobody@example.com")
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json() == {"detail": "Wrong email or password."}
+
+
+def test_login_for_an_unknown_email_still_verifies_a_hash(real, monkeypatch):
+    from gateway import passwords
     calls = []
 
-    class FakeSMTP:
-        def __init__(self, host, port, timeout=None):
-            calls.append(("connect", host, port))
+    class Spy:
+        def __init__(self, inner):
+            self.inner = inner
 
-        def __enter__(self):
-            return self
+        def verify(self, h, p):
+            calls.append(h)
+            return self.inner.verify(h, p)
 
-        def __exit__(self, *a):
-            return False
+        def hash(self, p):
+            return self.inner.hash(p)
 
-        def starttls(self, context=None):
-            calls.append(("starttls",))
-
-        def login(self, user, password):
-            calls.append(("login", user, password))
-
-        def send_message(self, msg):
-            calls.append(("send", msg["To"], msg["From"], msg.get_content()))
-
-    for key, value in {"SMTP_HOST": "smtp.test", "SMTP_PORT": 2525, "SMTP_USER": "u", "SMTP_PASSWORD": "p",
-                       "SMTP_FROM": "Sherlock <no-reply@test>", "SMTP_STARTTLS": True}.items():
-        monkeypatch.setattr(config, key, value)
-    monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)
-    import asyncio
-    assert asyncio.run(mailer.send_magic_link("kit@example.com", "https://x.test/?login_token=abc")) is True
-    assert [c[0] for c in calls] == ["connect", "starttls", "login", "send"]
-    assert calls[0] == ("connect", "smtp.test", 2525)
-    assert "https://x.test/?login_token=abc" in calls[3][3] and calls[3][2] == "Sherlock <no-reply@test>"
+    monkeypatch.setattr(passwords, "_hasher", Spy(passwords._hasher))
+    login(real, email="nobody@example.com")
+    assert len(calls) == 1
 
 
-# ----------------------------------------------------------------------------- verifier
+def test_anonymous_accounts_and_passwordless_users_cannot_log_in(real, store):
+    store.create_user(email="old@example.com", anonymous=False)          # legacy magic-link account
+    assert login(real, email="old@example.com", password=PASSWORD).status_code == 401
+
+
+def test_login_moves_the_anonymous_callers_cases_to_the_account(real, store):
+    uid = register(real).json()["user"]["id"]
+    guest = anon(real)
+    case = make_case(real, guest["token"])
+    r = login(real, token=guest["token"])
+    assert r.status_code == 200 and r.json()["user"]["id"] == uid != guest["user"]["id"]
+    assert store.get_case(case["id"])["owner_id"] == uid
+
+
+def test_a_failed_login_moves_nothing(real, store):
+    register(real)
+    guest = anon(real)
+    case = make_case(real, guest["token"])
+    assert login(real, password="wrong password", token=guest["token"]).status_code == 401
+    assert store.get_case(case["id"])["owner_id"] == guest["user"]["id"]
+
+
+def test_login_is_rate_limited_per_email_and_per_origin(real):
+    register(real)
+    codes = [login(real, password="bad password!").status_code for _ in range(11)]
+    assert codes[:10] == [401] * 10 and codes[10] == 429
+    assert login(real, email="someone-else@example.com").status_code == 401      # another address is unaffected
+    codes = [login(real, email=f"n{i}@example.com").status_code for i in range(25)]
+    assert codes.count(401) == 19 and codes[-1] == 429                              # 30 per origin, 11 used
+
+
+# ----------------------------------------------------------------------------- tokens
+def test_expired_token_is_401(real, store):
+    user = store.create_user(email="kit@example.com", anonymous=False)
+    now = datetime.now(UTC)
+    token = jwt.encode({"sub": user["id"], "anon": False, "email": "kit@example.com",
+                        "iat": now - timedelta(days=2), "exp": now - timedelta(seconds=1)}, SECRET, algorithm="HS256")
+    assert real.get("/auth/me", headers=bearer(token)).status_code == 401
+
+
+def test_bad_signature_and_wrong_algorithm_are_401(real, store):
+    user = store.create_user(email="kit@example.com", anonymous=False)
+    claims = {"sub": user["id"], "exp": datetime.now(UTC) + timedelta(days=1)}
+    forged = jwt.encode(claims, "another-secret-that-is-long-enough-123456", algorithm="HS256")
+    assert real.get("/auth/me", headers=bearer(forged)).status_code == 401
+    unsigned = jwt.encode(claims, key=None, algorithm="none")
+    assert real.get("/auth/me", headers=bearer(unsigned)).status_code == 401
+    no_exp = jwt.encode({"sub": user["id"]}, SECRET, algorithm="HS256")
+    assert real.get("/auth/me", headers=bearer(no_exp)).status_code == 401
+    good = jwt.encode(claims, SECRET, algorithm="HS256")
+    assert real.get("/auth/me", headers=bearer(good)).status_code == 200
+
+
+def test_deleted_user_is_401_once_the_cache_expires(real, store):
+    token = anon(real)["token"]
+    assert real.get("/auth/me", headers=bearer(token)).status_code == 200
+    del store.users[jwt.decode(token, SECRET, algorithms=["HS256"])["sub"]]
+    auth._cache.clear()
+    assert real.get("/auth/me", headers=bearer(token)).status_code == 401
+
+
+def test_missing_jwt_secret_fails_cleanly(real, monkeypatch, store):
+    good_token = anon(real)["token"]
+    monkeypatch.setattr(config, "JWT_SECRET", "")
+    auth._cache.clear()
+    for r in (real.post("/auth/anonymous"), register(real), login(real)):
+        assert r.status_code == 503 and "JWT_SECRET" in r.json()["detail"]
+    assert len(store.users) == 1                                   # only the guest from before; nothing new
+    assert real.get("/auth/me", headers=bearer(good_token)).status_code == 401      # nothing verifies without a secret
+
+
 async def test_verifier_resolves_and_caches(store, monkeypatch):
+    monkeypatch.setattr(config, "JWT_SECRET", SECRET)
     monkeypatch.setattr(auth, "_cache", {})
     user = store.create_user(email="kit@example.com", anonymous=False)
-    store.update_user(user["id"], {"email_verified_at": datetime.now(UTC).isoformat()})
-    store.create_auth_session(user["id"], hash_token("tok"), datetime.now(UTC) + timedelta(days=1))
+    token = auth.issue_token(user)
     calls = []
-    real_get = store.get_auth_session
-    store.get_auth_session = lambda h: calls.append(h) or real_get(h)
+    real_get = store.get_user
+    store.get_user = lambda uid: calls.append(uid) or real_get(uid)
 
-    expected = Principal(user["id"], False, "kit@example.com", True)
-    assert await auth.verify_session_token("tok") == expected
-    assert await auth.verify_session_token("tok") == expected
+    expected = Principal(user["id"], False, "kit@example.com")
+    assert await auth.verify_session_token(token) == expected
+    assert await auth.verify_session_token(token) == expected
     assert len(calls) == 1                                           # the second answer came from the cache
     assert await auth.verify_session_token("bad") is None
-    assert await auth.verify_session_token("bad") is None
-    assert len(calls) == 3                                           # failures are not cached
+    assert len(calls) == 1                                           # bad signatures never reach the store
 
-    auth.invalidate_token(hash_token("tok"))
-    await auth.verify_session_token("tok")
-    assert len(calls) == 4                                           # invalidation forces a lookup
+    auth.invalidate_user(user["id"])
+    await auth.verify_session_token(token)
+    assert len(calls) == 2                                           # invalidation forces a lookup
 
     monkeypatch.setattr(auth, "CACHE_TTL_S", -1.0)
     auth._cache.clear()
-    await auth.verify_session_token("tok")
-    await auth.verify_session_token("tok")
-    assert len(calls) == 6                                           # expired entries are re-verified
+    await auth.verify_session_token(token)
+    await auth.verify_session_token(token)
+    assert len(calls) == 4                                           # expired entries are re-verified
 
 
-async def test_unverified_email_is_not_a_verified_principal(store, monkeypatch):
-    monkeypatch.setattr(auth, "_cache", {})
-    user = store.create_user(email="kit@example.com", anonymous=False)
-    store.create_auth_session(user["id"], hash_token("t"), datetime.now(UTC) + timedelta(days=1))
-    p = await auth.verify_session_token("t")
-    assert p.email == "kit@example.com" and p.email_verified is False
+def test_logout_answers_204_without_or_with_a_token(real):
+    token = anon(real)["token"]
+    assert real.post("/auth/logout", headers=bearer(token)).status_code == 204
+    assert real.post("/auth/logout").status_code == 204
 
 
-def test_redirect_helper_boundaries(monkeypatch):
-    monkeypatch.setattr(config, "FRONTEND_ORIGINS", [FRONT + "/"])
-    assert auth_routes.redirect_allowed(FRONT + "/x") and not auth_routes.redirect_allowed(FRONT + "x.evil.com")
+# ----------------------------------------------------------------------------- operator
+def test_operator_check_with_a_password_account(store, monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_EMAILS", frozenset({"operator@example.com"}))
+    assert is_operator(Principal("u", False, "Operator@Example.com"))
+    assert not is_operator(Principal("u", False, "kit@example.com"))
+    assert not is_operator(Principal("u", True, "operator@example.com"))
+    assert not is_operator(Principal("u", False, None))
+
+
+def test_a_cli_created_operator_can_sign_in_and_use_the_panel(real, store):
+    assert manage.main(["create-user", "--email", "Operator@Example.com", "--password", PASSWORD, "--admin"]) == 0
+    token = login(real, email="operator@example.com").json()["token"]
+    assert real.get("/admin/overview", headers=bearer(token)).status_code == 200
+    plain = register(real).json()["token"]
+    assert real.get("/admin/overview", headers=bearer(plain)).status_code == 404       # hidden from non-operators
+
+
+# ----------------------------------------------------------------------------- CLI
+def test_cli_creates_a_user_who_can_log_in(real, store, capsys):
+    assert manage.main(["create-user", "--email", "New@Example.com", "--password", "a long password"]) == 0
+    user = store.get_user_by_email("new@example.com")
+    assert user["is_anonymous"] is False and user["password_hash"].startswith("$argon2id$")
+    assert "Created" in capsys.readouterr().out
+    assert login(real, email="new@example.com", password="a long password").status_code == 200
+
+
+def test_cli_refuses_to_overwrite_and_resets_on_request(real, store, capsys):
+    store.create_user(email="kit@example.com", anonymous=False, password_hash=hash_password("old password"))
+    assert manage.main(["create-user", "--email", "kit@example.com", "--password", "new password"]) == 1
+    assert "--reset-password" in capsys.readouterr().err
+    assert login(real, password="old password").status_code == 200
+    assert manage.main(["create-user", "--email", "kit@example.com", "--password", "new password",
+                        "--reset-password"]) == 0
+    assert login(real, password="old password").status_code == 401
+    assert login(real, password="new password").status_code == 200
+
+
+def test_cli_prompts_with_confirmation(store, monkeypatch, capsys):
+    answers = iter(["prompted password", "prompted password"])
+    monkeypatch.setattr(manage.getpass, "getpass", lambda prompt="": next(answers))
+    assert manage.main(["create-user", "--email", "p@example.com"]) == 0
+    assert store.get_user_by_email("p@example.com")["password_hash"]
+    answers = iter(["one password", "another password"])
+    assert manage.main(["create-user", "--email", "q@example.com"]) == 2
+    assert "do not match" in capsys.readouterr().err
+    assert store.get_user_by_email("q@example.com") is None
+
+
+def test_cli_validates_and_reminds_about_admin_emails(store, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ADMIN_EMAILS", frozenset())
+    assert manage.main(["create-user", "--email", "bad", "--password", PASSWORD]) == 2
+    assert manage.main(["create-user", "--email", "ok@example.com", "--password", "short"]) == 2
+    capsys.readouterr()
+    assert manage.main(["create-user", "--email", "ok@example.com", "--password", PASSWORD, "--admin"]) == 0
+    assert "ADMIN_EMAILS" in capsys.readouterr().out
+    monkeypatch.setattr(config, "ADMIN_EMAILS", frozenset({"op@example.com"}))
+    assert manage.main(["create-user", "--email", "op@example.com", "--password", PASSWORD, "--admin"]) == 0
+    assert "ADMIN_EMAILS" not in capsys.readouterr().out
+
+

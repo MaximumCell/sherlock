@@ -1,29 +1,33 @@
-"""Bearer-token auth: an opaque session token resolves to a `Principal`.
+"""Bearer-token auth: a signed JWT resolves to a `Principal`.
 
-Sessions are rows in `auth_sessions`; only the sha256 of the token is stored. Lookups go through a
-short in-process cache (60 s), and logging out drops the cache entry at once. Tests override
-`get_token_verifier`.
+Tokens are stateless (HS256, signed with `JWT_SECRET`) with the claims `sub` (user id), `anon`,
+`email`, `iat` and `exp`. Verification checks the signature and expiry, then loads the user (cached
+for 60 s) so a deleted user is refused; the Principal comes from that user row, not from the claims.
+Logout is client-side. Tests override `get_token_verifier`.
 """
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Annotated
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
 
+import jwt
 from fastapi import Depends, Header, HTTPException, Request
+from sherlock_core import config
 from sherlock_core.store import get_store
 
 from gateway.visitors import client_origin, touch_visitor
 
 log = logging.getLogger("sherlock.gateway.auth")
 
+ALGORITHM = "HS256"
 CACHE_TTL_S = 60.0
 CACHE_MAX = 2000
-TOUCH_EVERY_S = 600.0     # `last_used_at` is refreshed at most this often per session
+NOT_CONFIGURED = "Sign-in is not configured on this server (JWT_SECRET is missing)."
 
 
 @dataclass(frozen=True)
@@ -31,56 +35,70 @@ class Principal:
     user_id: str
     is_anonymous: bool = False
     email: str | None = None          # the account's email (None for anonymous sessions)
-    email_verified: bool = False      # the email was confirmed through a magic link
 
 
 TokenVerifier = Callable[[str], Awaitable[Principal | None]]
 
-_cache: dict[str, tuple[float, Principal]] = {}
-_touched: dict[str, float] = {}
+_cache: dict[str, tuple[float, Principal]] = {}      # user id -> (valid until, principal)
 
 
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
+def require_signing() -> None:
+    """503 when JWT_SECRET is not set (no token can be issued)."""
+    if not config.JWT_SECRET:
+        raise HTTPException(503, NOT_CONFIGURED)
 
 
-def invalidate_token(token_hash: str) -> None:
-    """Forget a cached session (logout)."""
-    _cache.pop(token_hash, None)
-    _touched.pop(token_hash, None)
+def issue_token(user: dict[str, Any]) -> str:
+    """A signed token for `user` (a users row). 503 when JWT_SECRET is not set."""
+    require_signing()
+    anonymous = bool(user.get("is_anonymous"))
+    now = datetime.now(UTC)
+    days = config.SESSION_DAYS_ANON if anonymous else config.SESSION_DAYS_USER
+    claims = {"sub": str(user["id"]), "anon": anonymous, "email": user.get("email"),
+              "iat": now, "exp": now + timedelta(days=days)}
+    return jwt.encode(claims, config.JWT_SECRET, algorithm=ALGORITHM)
 
 
-def _lookup(token_hash: str) -> Principal | None:
-    """Blocking store lookup. None when the session does not exist or has expired."""
-    store = get_store()
-    row = store.get_auth_session(token_hash)
-    if row is None:
+def invalidate_user(user_id: str) -> None:
+    """Forget a cached user (their account changed)."""
+    _cache.pop(user_id, None)
+
+
+def _principal(user: dict[str, Any]) -> Principal:
+    anonymous = bool(user.get("is_anonymous"))
+    email = (user.get("email") or "").strip() or None
+    return Principal(user_id=str(user["id"]), is_anonymous=anonymous, email=None if anonymous else email)
+
+
+def _decode(token: str) -> str | None:
+    if not config.JWT_SECRET:
         return None
-    now = time.monotonic()
-    if now - _touched.get(token_hash, -TOUCH_EVERY_S) >= TOUCH_EVERY_S:
-        if len(_touched) >= CACHE_MAX:
-            _touched.clear()
-        _touched[token_hash] = now
-        try:
-            store.touch_auth_session(token_hash)
-        except Exception as e:
-            log.warning("session touch failed: %s", type(e).__name__)
-    email = (row.get("email") or "").strip() or None
-    return Principal(user_id=str(row["user_id"]), is_anonymous=bool(row.get("is_anonymous")), email=email,
-                     email_verified=bool(email and row.get("email_verified_at")))
+    try:
+        claims = jwt.decode(token, config.JWT_SECRET, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
+    except jwt.PyJWTError:
+        return None
+    sub = claims.get("sub")
+    return sub if isinstance(sub, str) and sub else None
+
+
+def _load(user_id: str) -> Principal | None:
+    user = get_store().get_user(user_id)
+    return _principal(user) if user else None
 
 
 async def verify_session_token(token: str) -> Principal | None:
-    key = hash_token(token)
+    user_id = _decode(token)
+    if user_id is None:
+        return None
     now = time.monotonic()
-    hit = _cache.get(key)
+    hit = _cache.get(user_id)
     if hit and hit[0] > now:
         return hit[1]
-    principal = await asyncio.to_thread(_lookup, key)
+    principal = await asyncio.to_thread(_load, user_id)
     if principal is not None:
         if len(_cache) >= CACHE_MAX:
             _cache.clear()
-        _cache[key] = (now + CACHE_TTL_S, principal)
+        _cache[user_id] = (now + CACHE_TTL_S, principal)
     return principal
 
 

@@ -1,5 +1,5 @@
 # Sherlock on one machine: Postgres + the server (API, auth, live updates, uploads, job queues).
-#   cp .env.example .env     (fill in POSTGRES_PASSWORD, INTERNAL_SECRET, PUBLIC_BASE_URL, FRONTEND_ORIGINS)
+#   cp .env.example .env     (fill in POSTGRES_PASSWORD, INTERNAL_SECRET, JWT_SECRET, PUBLIC_BASE_URL, FRONTEND_ORIGINS)
 #   docker compose up -d --build
 # The server listens on 127.0.0.1:${SERVER_PORT:-8000} only: put your reverse proxy in front of it,
 # or start the bundled Caddy (ports 80/443) with:  docker compose --profile caddy up -d

@@ -43,8 +43,8 @@ def check_settings() -> None:
         log.error("INTERNAL_SECRET is not set: signed photo links and visitor hashing will fail")
     if not config.PUBLIC_BASE_URL:
         log.error("PUBLIC_BASE_URL is not set: signed photo links will have no host")
-    if not config.SMTP_HOST:
-        log.warning("SMTP_HOST is not set: sign-in links are written to the log instead of emailed")
+    if not config.JWT_SECRET:
+        log.error("JWT_SECRET is not set: nobody can sign in (no tokens are issued)")
 
 
 def create_app(*, background: bool | None = None) -> FastAPI:

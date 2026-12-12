@@ -9,7 +9,7 @@ import os
 import psycopg
 import pytest
 
-_TABLES = ("cases, users, rate_limits, visitor_sessions, search_log, audit_log, login_tokens")
+_TABLES = ("cases, users, rate_limits, visitor_sessions, search_log, audit_log")
 
 
 @pytest.fixture(scope="session")

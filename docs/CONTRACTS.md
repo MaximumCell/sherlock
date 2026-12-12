@@ -18,7 +18,7 @@ Run tests with `uv run pytest`. Tests are offline except the Postgres store and 
 
 ## Data flow
 
-1. The browser gets a session from the server (`POST /auth/anonymous`, upgraded to an account by an emailed magic link) and keeps the opaque token in `localStorage`.
+1. The browser gets a session from the server (`POST /auth/anonymous`, upgraded to an account by `POST /auth/register`, or `POST /auth/login` for an existing one) and keeps the JWT in `localStorage`.
 2. Every request, read or command, goes to the server with `Authorization: Bearer <session token>`. The browser never talks to the database.
 3. A command validates, rate-limits, inserts `jobs` rows and kicks the in-process queue drainers directly.
 4. A drainer (one per queue: `identity`, `infra`, `media`) claims jobs (`store.claim_job`), runs the module, upserts findings, then runs correlation for the case and syncs it.
@@ -172,7 +172,7 @@ Job `result`: `{"findings": <count>, "found": <count with status found>}`.
 ## Server HTTP API
 
 All routes return JSON matching `sherlock_core.models`. Errors: `{"detail": "<message>"}`.
-Auth: `Authorization: Bearer <session token>` (opaque, 32 random bytes; only its sha256 is stored); the server resolves it to the `Principal` `{user_id, is_anonymous, email, email_verified}`. Every case route checks ownership (demo cases are read-only).
+Auth: `Authorization: Bearer <JWT>` (HS256, signed with `JWT_SECRET`; claims `sub` user id, `anon`, `email`, `iat`, `exp`); the server checks signature and expiry, loads the user (cached 60 s; a deleted user is 401) and resolves the `Principal` `{user_id, is_anonymous, email}`. Every case route checks ownership (demo cases are read-only).
 
 | Method and path | Body | Returns |
 |---|---|---|
@@ -224,11 +224,11 @@ Rules:
 |---|---|---|
 | `POST /auth/anonymous` | | 201 `{token, user}`: new anonymous user and session (rate-limited per origin) |
 | `GET /auth/me` | | `{id, anonymous, email}`; 401 when the token is missing, invalid or expired |
-| `POST /auth/email` | `{email, redirect_to}` (Bearer optional) | 202 `{sent: true}`. `redirect_to` must start with an allowed origin (`FRONTEND_ORIGINS` + localhost:3000), else 400. Emails a link `redirect_to?login_token=<token>` (SMTP_*); without `SMTP_HOST` the link is logged at WARNING. Limited per email (5 / hour) and per origin |
-| `POST /auth/verify` | `{login_token}` (Bearer optional) | 200 `{token, user}`. Single use, valid `LOGIN_TOKEN_MINUTES`. An anonymous caller is upgraded in place (its cases stay); if the email already has an account, the caller's cases move to it. Invalid, used or expired: 400 `This sign-in link has expired or was already used.` |
-| `POST /auth/logout` | | 204, deletes the session |
+| `POST /auth/register` | `{email, password}` (Bearer optional) | 201 `{token, user}`. Email is lower-cased and validated, password 8-128 characters (400 with the reason). An anonymous caller becomes the account in place (its cases stay). 409 `An account with this email already exists.` Emails in `ADMIN_EMAILS` get 403 `This account is created on the server.` Limited to 10 / hour per origin |
+| `POST /auth/login` | `{email, password}` (Bearer optional) | 200 `{token, user}`. An anonymous caller's cases move to the account. Wrong password or unknown email: 401 `Wrong email or password.` (same answer, similar timing). Limited to 10 / 10 min per email and 30 / 10 min per origin |
+| `POST /auth/logout` | | 204. Tokens are stateless, so the client just drops its token |
 
-Sessions last `SESSION_DAYS_ANON` (365) / `SESSION_DAYS_USER` (90) days.
+Passwords are argon2id hashes in `users.password_hash`. Tokens last `SESSION_DAYS_ANON` (365) / `SESSION_DAYS_USER` (30) days. When `JWT_SECRET` is unset, anonymous, register and login answer 503 `Sign-in is not configured on this server (JWT_SECRET is missing).` Accounts for operators are created with `python -m gateway.manage create-user --email E [--admin] [--password P] [--reset-password]`.
 
 ### Reads (Bearer required; a case the caller cannot read, i.e. neither theirs nor a demo case, is 404 `case not found`)
 
@@ -261,7 +261,7 @@ Tables (`0001_init.sql`; only the server's admin routes read or write them):
 
 | Table | Columns |
 |---|---|
-| `visitor_sessions` | `user_id` (pk), `is_anonymous`, `email` (verified only), `first_seen`, `last_seen`, `ip_hash`, `country`, `user_agent` (300 chars), `search_count`, `refused_count` (kept by the `trg_search_log_counts` trigger), `blocked`, `blocked_at`, `blocked_reason` |
+| `visitor_sessions` | `user_id` (pk), `is_anonymous`, `email`, `first_seen`, `last_seen`, `ip_hash`, `country`, `user_agent` (300 chars), `search_count`, `refused_count` (kept by the `trg_search_log_counts` trigger), `blocked`, `blocked_at`, `blocked_reason` |
 | `search_log` | `id` (identity), `created_at`, `user_id`, `case_id` (no FK: set to null by hand when the case is deleted), `target_type`, `target_value`, `modules[]`, `outcome`, `detail`, `ip_hash`, `country`, `is_anonymous` |
 | `app_settings` | `key` (pk), `value` jsonb, `updated_at`, `updated_by`; key `scans_paused` |
 
@@ -272,9 +272,9 @@ Privacy rules (not negotiable):
 - `search_log` rows are deleted after 90 days (`purge_old_search_log`, called by the gateway at most once a day). The responsible-use page and the first-search dialog say so.
 - Lists in the panel show cases as metadata only (title, targets, counts). The full contents of a case (findings included) are shown only in the read-only case view below, one case at a time, and every opening is recorded on that case's own audit log, which its owner sees in the case history. Visitors are told this in the first-search acknowledgement, "How it works" and the responsible-use page.
 
-Every authenticated request touches the caller's `visitor_sessions` row (at most once a minute per session, in-process throttle). `Principal` carries `email` and `email_verified` from the signed-in user.
+Every authenticated request touches the caller's `visitor_sessions` row (at most once a minute per session, in-process throttle). `Principal` carries the signed-in user's `email`.
 
-Admin API. Guard: a non-anonymous principal whose **verified** email is in `ADMIN_EMAILS` (comma-separated, case-insensitive; empty means nobody). Everyone else, with or without a token, gets `404 {"detail": "Not Found"}` for every method and path under `/admin` (no 401/403/405), and the routes are not in the OpenAPI schema. Lists take `limit` and `cursor` and return `{items, next_cursor}`. Every action writes `audit_log` (`case_id` null, `actor = "operator"`, `action = operator_*`, `detail.admin = <email>`).
+Admin API. Guard: a non-anonymous principal (a signed-in account) whose email is in `ADMIN_EMAILS` (comma-separated, case-insensitive; empty means nobody). Everyone else, with or without a token, gets `404 {"detail": "Not Found"}` for every method and path under `/admin` (no 401/403/405), and the routes are not in the OpenAPI schema. Lists take `limit` and `cursor` and return `{items, next_cursor}`. Every action writes `audit_log` (`case_id` null, `actor = "operator"`, `action = operator_*`, `detail.admin = <email>`).
 
 | Method and path | Body | Returns |
 |---|---|---|
@@ -301,7 +301,7 @@ A drainer is a small pool: up to `WORKER_CONCURRENCY` (3, **per queue**) jobs at
 
 ## Environment
 
-See `packages/core/sherlock_core/config.py` and `.env.example`. Required: `DATABASE_URL` (compose builds it from `POSTGRES_PASSWORD`), `INTERNAL_SECRET`, `PUBLIC_BASE_URL`, `FRONTEND_ORIGINS`. Also: `MEDIA_DIR`; `SMTP_*` (sign-in email; link logged without it); `ADMIN_EMAILS` turns on the operator panel; search limits, `REQUIRE_SIGN_IN`, `WORKER_CONCURRENCY` (per queue); `WINDY_WEBCAMS_KEY` and `MAPILLARY_TOKEN` for the optional photo-location modules; `GEO_CHECKS_PER_CASE_PER_10M`, `GEO_CHECKS_PER_SESSION_PER_DAY`. Web app: `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_REQUIRE_SIGN_IN` (default true; only decides whether the app asks for sign-in before calling the server, which decides), `NEXT_PUBLIC_FIXTURES`, `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` (fixture mode; also `?signin=required`).
+See `packages/core/sherlock_core/config.py` and `.env.example`. Required: `DATABASE_URL` (compose builds it from `POSTGRES_PASSWORD`), `INTERNAL_SECRET`, `PUBLIC_BASE_URL`, `FRONTEND_ORIGINS`. Also: `MEDIA_DIR`; `JWT_SECRET` (required; signs the sign-in tokens), `SESSION_DAYS_USER` (30) / `SESSION_DAYS_ANON` (365); `ADMIN_EMAILS` turns on the operator panel; search limits, `REQUIRE_SIGN_IN`, `WORKER_CONCURRENCY` (per queue); `WINDY_WEBCAMS_KEY` and `MAPILLARY_TOKEN` for the optional photo-location modules; `GEO_CHECKS_PER_CASE_PER_10M`, `GEO_CHECKS_PER_SESSION_PER_DAY`. Web app: `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_REQUIRE_SIGN_IN` (default true; only decides whether the app asks for sign-in before calling the server, which decides), `NEXT_PUBLIC_FIXTURES`, `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` (fixture mode; also `?signin=required`).
 
 ## Boundaries (not negotiable)
 

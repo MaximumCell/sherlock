@@ -1,72 +1,57 @@
-"""Our own sign-in: anonymous sessions and email magic links. Tokens are opaque; only sha256 is stored."""
+"""Our own sign-in: anonymous sessions and email + password accounts, with JWT bearer tokens."""
 from __future__ import annotations
 
 import asyncio
 import logging
 import re
-import secrets
-from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
-from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response
+import psycopg.errors
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sherlock_core import config
 from sherlock_core.store import Store, get_store
 
-from gateway.auth import CurrentPrincipal, OptionalPrincipal, hash_token, invalidate_token
-from gateway.mailer import send_magic_link
+from gateway.auth import (
+    CurrentPrincipal,
+    OptionalPrincipal,
+    Principal,
+    invalidate_user,
+    issue_token,
+    require_signing,
+)
+from gateway.passwords import check_password_rules, hash_password, verify_password
 from gateway.visitors import Origin, get_origin
 
 log = logging.getLogger("sherlock.gateway.auth")
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-LOCAL_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000")
 ANON_PER_ORIGIN = (600, 20)          # (window seconds, limit)
-EMAIL_PER_ADDRESS = (3600, 5)
-EMAIL_PER_ORIGIN = (3600, 20)
-INVALID_LINK = "This sign-in link has expired or was already used."
+REGISTER_PER_ORIGIN = (3600, 10)
+LOGIN_PER_EMAIL = (600, 10)
+LOGIN_PER_ORIGIN = (600, 30)
+BAD_LOGIN = "Wrong email or password."
+EMAIL_TAKEN = "An account with this email already exists."
+BAD_EMAIL = "Enter a valid email address."
+ADMIN_ON_SERVER = "This account is created on the server."
 _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 
 StoreDep = Annotated[Store, Depends(get_store)]
 OriginDep = Annotated[Origin, Depends(get_origin)]
 
 
-class EmailBody(BaseModel):
+class Credentials(BaseModel):
     email: str
-    redirect_to: str
-
-
-class VerifyBody(BaseModel):
-    login_token: str
-
-
-def allowed_origins() -> list[str]:
-    return list(dict.fromkeys([o.rstrip("/") for o in config.FRONTEND_ORIGINS] + list(LOCAL_ORIGINS)))
-
-
-def redirect_allowed(url: str) -> bool:
-    """The URL is an allowed origin or lives under one (the boundary is checked, so
-    `https://app.example.evil.com` does not pass for `https://app.example`)."""
-    url = (url or "").strip()
-    return any(url == o or (url.startswith(o) and url[len(o)] in "/?#") for o in allowed_origins())
-
-
-def magic_link(redirect_to: str, token: str) -> str:
-    base, hash_, fragment = redirect_to.strip().partition("#")
-    sep = "&" if "?" in base else "?"
-    return f"{base}{sep}login_token={quote(token)}{hash_}{fragment}"
+    password: str
 
 
 def user_json(user: dict[str, Any]) -> dict[str, Any]:
     return {"id": str(user["id"]), "anonymous": bool(user.get("is_anonymous")), "email": user.get("email")}
 
 
-def _new_session(store: Store, user: dict[str, Any]) -> str:
-    days = config.SESSION_DAYS_ANON if user.get("is_anonymous") else config.SESSION_DAYS_USER
-    token = secrets.token_urlsafe(32)
-    store.create_auth_session(str(user["id"]), hash_token(token), datetime.now(UTC) + timedelta(days=days))
-    return token
+def valid_email(raw: str) -> str | None:
+    email = raw.strip().lower()
+    return email if _EMAIL.match(email) and len(email) <= 254 else None
 
 
 def _limit(store: Store, key: str, rule: tuple[int, int], message: str) -> None:
@@ -75,14 +60,18 @@ def _limit(store: Store, key: str, rule: tuple[int, int], message: str) -> None:
         raise HTTPException(429, message, headers={"Retry-After": str(window)})
 
 
+def _session(user: dict[str, Any]) -> dict[str, Any]:
+    return {"token": issue_token(user), "user": user_json(user)}
+
+
 @router.post("/anonymous", status_code=201)
 async def anonymous(store: StoreDep, origin: OriginDep):
     if origin.ip_hash:
         await asyncio.to_thread(_limit, store, f"auth:anon:{origin.ip_hash}", ANON_PER_ORIGIN,
                                 "Too many new sessions from this network. Try again in a few minutes.")
+    require_signing()          # 503 before a user row is created
     user = await asyncio.to_thread(store.create_user, anonymous=True)
-    token = await asyncio.to_thread(_new_session, store, user)
-    return {"token": token, "user": user_json(user)}
+    return _session(user)
 
 
 @router.get("/me")
@@ -90,66 +79,66 @@ async def me(principal: CurrentPrincipal):
     return {"id": principal.user_id, "anonymous": principal.is_anonymous, "email": principal.email}
 
 
-@router.post("/email", status_code=202)
-async def email_link(body: EmailBody, principal: OptionalPrincipal, store: StoreDep, origin: OriginDep,
-                     background: BackgroundTasks):
-    email = body.email.strip().lower()
-    if not _EMAIL.match(email) or len(email) > 254:
-        raise HTTPException(400, "Enter a valid email address.")
-    if not redirect_allowed(body.redirect_to):
-        raise HTTPException(400, "redirect_to is not an allowed address.")
-    await asyncio.to_thread(_limit, store, f"auth:email:{email}", EMAIL_PER_ADDRESS,
-                            "Too many sign-in links were requested for this address. Try again later.")
+def _register(store: Store, email: str, password_hash: str, caller: Principal | None) -> dict[str, Any]:
+    if store.get_user_by_email(email):
+        raise HTTPException(409, EMAIL_TAKEN)
+    try:
+        anon = store.get_user(caller.user_id) if caller and caller.is_anonymous else None
+        if anon and anon.get("is_anonymous"):          # the guest becomes the account; its cases stay
+            user = store.update_user(str(anon["id"]), {"email": email, "password_hash": password_hash,
+                                                       "is_anonymous": False})
+            if user is None:
+                raise HTTPException(401, "invalid or expired session")
+            invalidate_user(str(user["id"]))
+            return user
+        return store.create_user(email=email, anonymous=False, password_hash=password_hash)
+    except (ValueError, psycopg.errors.UniqueViolation):      # lost a race for the same address
+        raise HTTPException(409, EMAIL_TAKEN) from None
+
+
+@router.post("/register", status_code=201)
+async def register(body: Credentials, principal: OptionalPrincipal, store: StoreDep, origin: OriginDep):
+    email = valid_email(body.email)
+    if email is None:
+        raise HTTPException(400, BAD_EMAIL)
+    problem = check_password_rules(body.password)
+    if problem:
+        raise HTTPException(400, problem)
+    if email in config.ADMIN_EMAILS:
+        raise HTTPException(403, ADMIN_ON_SERVER)
+    require_signing()
     if origin.ip_hash:
-        await asyncio.to_thread(_limit, store, f"auth:email-origin:{origin.ip_hash}", EMAIL_PER_ORIGIN,
-                                "Too many sign-in links were requested from this network. Try again later.")
-    token = secrets.token_urlsafe(32)
-    upgrade = principal.user_id if principal and principal.is_anonymous else None
-    expires = datetime.now(UTC) + timedelta(minutes=config.LOGIN_TOKEN_MINUTES)
-    await asyncio.to_thread(store.create_login_token, hash_token(token), email, upgrade, expires)
-    background.add_task(send_magic_link, email, magic_link(body.redirect_to, token))
-    return {"sent": True}
+        await asyncio.to_thread(_limit, store, f"auth:register:{origin.ip_hash}", REGISTER_PER_ORIGIN,
+                                "Too many accounts were created from this network. Try again later.")
+    password_hash = await asyncio.to_thread(hash_password, body.password)
+    user = await asyncio.to_thread(_register, store, email, password_hash, principal)
+    return _session(user)
 
 
-def _resolve(store: Store, row: dict[str, Any]) -> dict[str, Any]:
-    """The user a consumed login token signs in (see docs/PLAN-single-service.md, POST /auth/verify)."""
-    email = row["email"]
-    upgrade_id = str(row["upgrade_user_id"]) if row.get("upgrade_user_id") else None
-    verified = datetime.now(UTC).isoformat()
-    existing = store.get_user_by_email(email)
-    if existing:
-        if upgrade_id and upgrade_id != str(existing["id"]):
-            store.reassign_cases(upgrade_id, str(existing["id"]))
-        if not existing.get("email_verified_at") or existing.get("is_anonymous"):
-            existing = store.update_user(str(existing["id"]), {"email_verified_at": verified,
-                                                               "is_anonymous": False}) or existing
-        return existing
-    anon = store.get_user(upgrade_id) if upgrade_id else None
-    if anon and anon.get("is_anonymous"):
-        return store.update_user(str(anon["id"]), {"email": email, "is_anonymous": False,
-                                                   "email_verified_at": verified}) or anon
-    user = store.create_user(email=email, anonymous=False)
-    return store.update_user(str(user["id"]), {"email_verified_at": verified}) or user
+def _login(store: Store, email: str, password: str, caller: Principal | None) -> dict[str, Any]:
+    user = store.get_user_by_email(email)
+    ok = verify_password(user.get("password_hash") if user else None, password)
+    if not (ok and user):
+        raise HTTPException(401, BAD_LOGIN)
+    if caller and caller.is_anonymous and caller.user_id != str(user["id"]):
+        store.reassign_cases(caller.user_id, str(user["id"]))
+    return user
 
 
-def _verify(store: Store, login_token: str) -> dict[str, Any]:
-    row = store.consume_login_token(hash_token(login_token.strip()))
-    if row is None:
-        raise HTTPException(400, INVALID_LINK)
-    user = _resolve(store, row)
-    return {"token": _new_session(store, user), "user": user_json(user)}
-
-
-@router.post("/verify")
-async def verify(body: VerifyBody, store: StoreDep):
-    return await asyncio.to_thread(_verify, store, body.login_token)
+@router.post("/login")
+async def login(body: Credentials, principal: OptionalPrincipal, store: StoreDep, origin: OriginDep):
+    email = body.email.strip().lower()
+    require_signing()
+    await asyncio.to_thread(_limit, store, f"auth:login:{email}", LOGIN_PER_EMAIL,
+                            "Too many sign-in attempts for this address. Try again in a few minutes.")
+    if origin.ip_hash:
+        await asyncio.to_thread(_limit, store, f"auth:login-origin:{origin.ip_hash}", LOGIN_PER_ORIGIN,
+                                "Too many sign-in attempts from this network. Try again in a few minutes.")
+    user = await asyncio.to_thread(_login, store, email, body.password, principal)
+    return _session(user)
 
 
 @router.post("/logout", status_code=204, response_class=Response, response_model=None)
-async def logout(store: StoreDep, authorization: Annotated[str | None, Header()] = None):
-    scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() == "bearer" and token.strip():
-        key = hash_token(token.strip())
-        await asyncio.to_thread(store.delete_auth_session, key)
-        invalidate_token(key)
+async def logout():
+    """Tokens are stateless: the client just forgets its token."""
     return Response(status_code=204)

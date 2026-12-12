@@ -56,8 +56,8 @@ class SearchRefused(HTTPException):
 
 
 def is_operator(principal: Principal) -> bool:
-    """A signed-in session whose VERIFIED email is in ADMIN_EMAILS."""
-    return (not principal.is_anonymous and principal.email_verified
+    """A signed-in account (not anonymous) whose email is in ADMIN_EMAILS."""
+    return (not principal.is_anonymous
             and (principal.email or "").strip().lower() in config.ADMIN_EMAILS)
 
 

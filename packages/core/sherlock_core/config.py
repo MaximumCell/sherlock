@@ -27,21 +27,15 @@ QUEUES = [q.strip() for q in env("QUEUES", "identity,infra,media").split(",") if
 # next to the live site) only runs its own jobs: QUEUE_PREFIX=local- gives local-identity, ...
 QUEUE_PREFIX = env("QUEUE_PREFIX")
 FRONTEND_ORIGINS = [o.strip() for o in env("FRONTEND_ORIGINS").split(",") if o.strip()]
-# Operator panel (/admin): comma-separated emails of signed-in, verified accounts that may use it.
+# Operator panel (/admin): comma-separated emails of signed-in accounts that may use it.
 # Case-insensitive. Empty means nobody is an operator.
 ADMIN_EMAILS = frozenset(e.strip().lower() for e in env("ADMIN_EMAILS").split(",") if e.strip())
 
 # --- sign-in
-# Magic-link email. Without SMTP_HOST the link is only written to the server log.
-SMTP_HOST = env("SMTP_HOST")
-SMTP_PORT = int(env("SMTP_PORT", "587"))
-SMTP_USER = env("SMTP_USER")
-SMTP_PASSWORD = env("SMTP_PASSWORD")
-SMTP_FROM = env("SMTP_FROM")
-SMTP_STARTTLS = env("SMTP_STARTTLS", "true").lower() not in ("0", "false", "no", "off")
+# Bearer tokens are JWTs (HS256) signed with JWT_SECRET; without it the server cannot sign anyone in.
+JWT_SECRET = env("JWT_SECRET")
 SESSION_DAYS_ANON = int(env("SESSION_DAYS_ANON", "365"))
-SESSION_DAYS_USER = int(env("SESSION_DAYS_USER", "90"))
-LOGIN_TOKEN_MINUTES = int(env("LOGIN_TOKEN_MINUTES", "15"))
+SESSION_DAYS_USER = int(env("SESSION_DAYS_USER", "30"))
 
 # --- LLM
 MODEL_NAME = env("MODEL_NAME", "gemma-4-26b-a4b-it")

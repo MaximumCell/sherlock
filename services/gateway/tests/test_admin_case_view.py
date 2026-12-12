@@ -46,7 +46,7 @@ def test_findings_are_paginated(client, store):
     assert len([a for a in store.list_audit(cid) if a["action"] == "admin_case_viewed"]) == 1   # one opening
 
 
-@pytest.mark.parametrize("who", [None, "anon", "user", "unverified"])
+@pytest.mark.parametrize("who", [None, "anon", "user", "member"])
 def test_everyone_else_gets_404_and_nothing_is_logged(client, store, who):
     cid = _case_with_content(store)
     r = client.get(f"/admin/cases/{cid}", headers=auth(who) if who else {})

@@ -3,6 +3,7 @@
  * Sessions are opaque bearer tokens kept in localStorage, reads are plain GET routes, live
  * updates are a Server-Sent Events stream and uploads are multipart POSTs.
  */
+import { toast } from "sonner";
 import type { AppEnv } from "../env";
 import { toPlatformEntries } from "../platforms";
 import type {
@@ -208,8 +209,12 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
       );
       if (res) storeSession(res.token, res.session);
     } catch (err) {
-      // an expired or used link: carry on with the current (or a new guest) session
-      console.warn("Sign-in link was not accepted:", err instanceof Error ? err.message : err);
+      // an expired or used link: carry on with the current (or a new guest) session, and say so
+      toast.error("Could not sign you in", {
+        description:
+          err instanceof GatewayError && err.detail ? err.detail : "The sign-in link was not accepted. Request a new one.",
+        duration: 10000,
+      });
     }
   }
 
@@ -341,11 +346,18 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
     listAudit: (caseId) =>
       getList(caseId ? `/audit?case_id=${encodeURIComponent(caseId)}` : "/audit", toAuditEntry),
 
-    subscribeCase(caseId, onEvent) {
-      return subscribe(`/events?case_id=${encodeURIComponent(caseId)}`, (data) => {
-        const event = toChangeEvent(data);
-        if (event) onEvent(event);
-      });
+    subscribeCase(caseId, onEvent, onResync) {
+      return subscribe(
+        `/events?case_id=${encodeURIComponent(caseId)}`,
+        (data) => {
+          const event = toChangeEvent(data);
+          if (event) onEvent(event);
+        },
+        // events may have been missed while the stream was down
+        (reconnect) => {
+          if (reconnect) onResync?.();
+        },
+      );
     },
 
     subscribeCaseList(onChange) {

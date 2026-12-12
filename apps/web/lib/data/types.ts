@@ -88,7 +88,15 @@ export interface DataSource {
   listAudit(caseId?: string): Promise<AuditEntry[]>;
 
   // live updates (Server-Sent Events)
-  subscribeCase(caseId: string, onEvent: (event: ChangeEvent) => void): Unsubscribe;
+  /**
+   * `onResync` fires each time the stream reconnects after a drop: events may have been missed
+   * meanwhile, so the caller should refetch what it shows.
+   */
+  subscribeCase(
+    caseId: string,
+    onEvent: (event: ChangeEvent) => void,
+    onResync?: () => void,
+  ): Unsubscribe;
   subscribeCaseList(onChange: () => void): Unsubscribe;
 
   // commands (gateway)

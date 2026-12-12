@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { resolveEnv } from "../env";
 import { createLiveDataSource, SESSION_STORAGE_KEY, toChangeEvent } from "./live";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const env = resolveEnv({ apiUrl: "http://api.test" });
 const UID = "00000000-0000-4000-8000-0000000000aa";
@@ -113,6 +116,56 @@ describe("live session", () => {
     expect(storage.getItem(SESSION_STORAGE_KEY)).toBe("signed");
     expect(window.location.search).toBe("?x=1");
     expect(window.location.hash).toBe("#top");
+  });
+
+  it("tells the user when the sign-in link was rejected, and still strips it from the URL", async () => {
+    window.history.replaceState(null, "", "/cases?login_token=old");
+    vi.mocked(toast.error).mockClear();
+    const detail = "This sign-in link has expired or was already used.";
+    const { fn } = mockFetch({
+      "POST /auth/verify": () => json(400, { detail }),
+      "POST /auth/anonymous": () => json(201, { token: "guest", user: anonUser }),
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage: memoryStorage() });
+    expect((await ds.getSession())?.anonymous).toBe(true);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0]?.[1]).toMatchObject({ description: detail });
+    expect(window.location.search).toBe("");
+  });
+
+  it("shows the gateway's own message when the server cannot be reached", async () => {
+    window.history.replaceState(null, "", "/?login_token=old");
+    vi.mocked(toast.error).mockClear();
+    const fn = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/auth/verify")
+        ? Promise.reject(new TypeError("offline"))
+        : json(201, { token: "guest", user: anonUser }),
+    );
+    const ds = createLiveDataSource(env, { fetchImpl: fn as unknown as typeof fetch, storage: memoryStorage() });
+    await ds.getSession();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    const description = (vi.mocked(toast.error).mock.calls[0]?.[1] as { description: string }).description;
+    expect(description).toMatch(/did not respond/i);
+  });
+
+  it("calls onResync on every reconnect of a case stream, not on the first open", async () => {
+    let opens = 0;
+    const fn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/auth/anonymous")) return json(201, { token: "t", user: anonUser });
+      opens += 1;
+      return new Response(new ReadableStream({ start: (c) => c.close() }), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn as unknown as typeof fetch, storage: memoryStorage() });
+    const onResync = vi.fn();
+    const stop = ds.subscribeCase("c1", () => undefined, onResync);
+    await vi.waitFor(() => expect(opens).toBeGreaterThanOrEqual(2), { timeout: 4000 });
+    stop();
+    expect(onResync).toHaveBeenCalled();
+    expect(onResync.mock.calls.length).toBe(opens - 1);
   });
 
   it("sends the email link request with redirect_to and reports email_sent", async () => {

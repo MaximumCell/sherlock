@@ -1,9 +1,10 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { useData } from "@/components/providers/data-provider";
 import { FIXTURE_MODULES } from "../data/fixtures/catalogue";
+import type { DataMode } from "../env";
 import { installPlatforms } from "../platforms";
 import type { Job, ModuleInfo } from "../types";
 import { applyChangeEvent, keys } from "./cache";
@@ -136,6 +137,19 @@ export function usePlatformRegistry(): void {
   }, [query.data]);
 }
 
+/** After a stream reconnect: refetch everything a case page shows, as events may have been missed. */
+export function resyncCase(client: QueryClient, mode: DataMode, caseId: string): void {
+  for (const queryKey of [
+    keys.case(mode, caseId),
+    keys.findings(mode, caseId),
+    keys.correlations(mode, caseId),
+    keys.jobs(mode, caseId),
+    keys.entities(mode, caseId),
+  ]) {
+    void client.invalidateQueries({ queryKey });
+  }
+}
+
 /** Subscribe to Realtime for one case and patch the query cache as rows change. */
 export function useCaseRealtime(caseId: string) {
   const { ds, mode } = useData();
@@ -160,7 +174,8 @@ export function useCaseRealtime(caseId: string) {
           // the score only counts found rows and approved links; refresh lazily
           void client.invalidateQueries({ queryKey: keys.exposure(mode, caseId) });
         }
-      }),
+      },
+      () => resyncCase(client, mode, caseId)),
     [ds, mode, caseId, client],
   );
 }

@@ -110,6 +110,7 @@ def client(store, woken, llm, monkeypatch):
     monkeypatch.setattr(config, "FRONTEND_ORIGINS", ["https://sherlock.example"])
     monkeypatch.setattr(config, "ADMIN_EMAILS", ADMIN_EMAILS)
     monkeypatch.setattr(config, "INTERNAL_SECRET", "test-secret")
+    monkeypatch.setattr(config, "DATABASE_URL", "")     # no listener or drainers in unit tests
     reset_touch_cache()
     reset_purge_clock()
     app = create_app()

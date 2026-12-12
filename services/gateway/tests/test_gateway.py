@@ -18,7 +18,7 @@ def _demo_case(store):
 
 # ----------------------------------------------------------------------------- meta
 def test_health_and_modules_are_public(client):
-    assert client.get("/health").json() == {"ok": True, "service": "sherlock-gateway"}
+    assert client.get("/health").json() == {"ok": True, "service": "sherlock", "db": True, "queues": {}}
     mods = client.get("/modules").json()
     assert {m["name"] for m in mods} == {"handles", "mailcheck", "dns", "people"}
     assert all(m["available"] and m["queue"] in ("identity", "infra", "media") for m in mods)
@@ -51,7 +51,7 @@ def test_removed_legacy_routes_are_gone(client, make_case, as_anon):
     cid = make_case()["case"]["id"]
     assert client.post(f"/cases/{cid}/run", headers=as_anon).status_code == 404
     assert client.post(f"/cases/{cid}/run-with-variations", headers=as_anon).status_code == 404
-    assert client.get("/cases", headers=as_anon).status_code == 405  # reads go to Supabase
+    assert client.get("/cases", headers=as_anon).status_code == 200   # the read routes
 
 
 # ----------------------------------------------------------------------------- auth and ownership

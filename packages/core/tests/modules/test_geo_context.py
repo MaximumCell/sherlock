@@ -153,7 +153,10 @@ async def test_nothing_stored_is_finer_than_a_district(respx_mock, store, fxj):
 
 async def test_uses_the_claimed_point_when_the_photo_has_no_gps(respx_mock, store, fxj):
     respx_mock.get(IMG).respond(content=_jpeg(gps=False, when=None), headers={"content-type": "image/jpeg"})
+    # The module asks the forecast API for the last few days and the archive for older dates, so the
+    # answer depends on today's date. Serve the same fixture from both to keep the test date-independent.
     respx_mock.get(FORECAST).respond(json=fxj("geo_openmeteo_forecast"))
+    respx_mock.get(ARCHIVE).respond(json=fxj("geo_openmeteo_forecast"))
     respx_mock.get(REVERSE).respond(json=fxj("geo_nominatim_reverse"))
     search = respx_mock.get(SEARCH).respond(json=[])
     _, found = await _run(store, claim={"lat": 48.8566, "lon": 2.3522, "taken_at": "2026-11-21T14:00:00+01:00"})

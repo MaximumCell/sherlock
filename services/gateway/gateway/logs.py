@@ -1,4 +1,4 @@
-"""One JSON object per log line (Render's log viewer and grep both cope with it)."""
+"""One JSON object per log line (docker logs and grep both cope with it)."""
 import json
 import logging
 import sys

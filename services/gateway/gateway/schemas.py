@@ -110,6 +110,8 @@ class ChatRequest(BaseModel):
 class Health(BaseModel):
     ok: bool
     service: str
+    db: bool = True
+    queues: dict[str, bool] = {}
 
 
 class PlatformOut(BaseModel):

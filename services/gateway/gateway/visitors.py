@@ -47,7 +47,7 @@ def hash_ip(ip: str) -> str:
 
 
 def client_ip(request: Request) -> str | None:
-    """First hop of X-Forwarded-For (set by Render's edge), else the socket peer."""
+    """First hop of X-Forwarded-For (set by the reverse proxy), else the socket peer."""
     forwarded = request.headers.get("x-forwarded-for", "")
     first = forwarded.split(",")[0].strip()
     if first:

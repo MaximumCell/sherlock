@@ -1,4 +1,4 @@
-"""Case commands. Reads (lists of cases, findings, jobs, ...) are served by Supabase, not here."""
+"""Case commands. Reads (lists of cases, findings, jobs, ...) are in routers/reads.py."""
 from __future__ import annotations
 
 import logging

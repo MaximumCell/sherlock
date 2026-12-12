@@ -10,6 +10,7 @@ dependencies = [
     "sherlock-core[identity,infra,media,phone,search]",
     "fastapi>=0.115",
     "uvicorn>=0.32",
+    "python-multipart>=0.0.9",
     "google-genai>=0.3",
 ]
 

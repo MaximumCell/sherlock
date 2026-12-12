@@ -1,16 +1,9 @@
-"""Agent chat with a mock LLM, the worker wake call, and the Supabase token verifier."""
+"""Agent chat with a mock LLM."""
 import json
-import time
-from types import SimpleNamespace
 
-import httpx
-import respx
-from gateway import auth, wake
 from gateway.agent.orchestrator import SYSTEM_PROMPT, TOOL_SCHEMAS, Agent
-from gateway.auth import Principal
-from sherlock_core import config, jobs
+from sherlock_core import config
 from sherlock_core.models import make_finding
-from sherlock_core.store import set_store
 
 
 # ----------------------------------------------------------------------------- agent
@@ -98,83 +91,3 @@ def test_agent_prompt_keeps_the_boundaries_and_drops_spiderfoot():
     assert "spiderfoot" not in text
     assert "phone numbers or national id" in text and "approved by a human reviewer" in text
     assert Agent.__init__.__defaults__ == (None,)  # the LLM client stays the swap point
-
-
-# ----------------------------------------------------------------------------- wake
-@respx.mock
-async def test_poke_signs_the_body_and_targets_each_queue(monkeypatch):
-    monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://id.test/", "infra": "http://infra.test", "media": ""})
-    identity = respx.post("http://id.test/wake").mock(return_value=httpx.Response(202))
-    infra = respx.post("http://infra.test/wake").mock(return_value=httpx.Response(202))
-
-    await wake.poke_workers(["identity", "infra", "media", "identity"])
-
-    assert identity.call_count == 1 and infra.call_count == 1
-    req = identity.calls.last.request
-    assert jobs.verify_wake(req.content, req.headers["X-Sherlock-Signature"], "s3cret")
-    assert abs(json.loads(req.content)["ts"] - time.time()) < 5
-
-
-@respx.mock
-async def test_poke_never_raises(monkeypatch):
-    monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://id.test", "infra": "http://infra.test", "media": ""})
-    respx.post("http://id.test/wake").mock(side_effect=httpx.ReadTimeout("cold start"))
-    ok = respx.post("http://infra.test/wake").mock(return_value=httpx.Response(500))
-    await wake.poke_workers(["identity", "infra"])  # a cold or broken worker is not an error
-    assert ok.call_count == 1
-
-    monkeypatch.setattr(config, "INTERNAL_SECRET", "")
-    await wake.poke_workers(["identity"])  # unsigned calls are never sent
-    assert respx.calls.call_count == 2
-
-
-def test_a_failed_poke_does_not_fail_the_request(client, store, as_anon, monkeypatch):
-    from gateway.wake import get_waker
-
-    async def broken(queues):
-        await wake.poke_workers(queues)
-
-    monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://127.0.0.1:9", "infra": "", "media": ""})
-    monkeypatch.setattr(wake, "WAKE_TIMEOUT_S", 0.2)
-    client.app.dependency_overrides[get_waker] = lambda: broken
-    r = client.post("/cases", headers=as_anon, json={"identifiers": [{"type": "username", "value": "octocat"}]})
-    assert r.status_code == 201 and len(r.json()["jobs"]) == 2
-
-
-# ----------------------------------------------------------------------------- token verifier
-class _FakeAuth:
-    def __init__(self):
-        self.calls = 0
-
-    def get_user(self, token):
-        self.calls += 1
-        if token == "good":
-            return SimpleNamespace(user=SimpleNamespace(id="uid-1", is_anonymous=True))
-        if token == "member":
-            return SimpleNamespace(user=SimpleNamespace(id="uid-2", is_anonymous=False))
-        raise RuntimeError("invalid JWT")
-
-
-async def test_supabase_verifier_resolves_and_caches(monkeypatch):
-    fake = _FakeAuth()
-    set_store(SimpleNamespace(c=SimpleNamespace(auth=fake)))
-    monkeypatch.setattr(auth, "_cache", {})
-    try:
-        assert await auth.verify_supabase_token("good") == Principal("uid-1", True)
-        assert await auth.verify_supabase_token("good") == Principal("uid-1", True)
-        assert fake.calls == 1  # second answer came from the cache
-        assert await auth.verify_supabase_token("member") == Principal("uid-2", False)
-        assert await auth.verify_supabase_token("bad") is None
-        assert await auth.verify_supabase_token("bad") is None
-        assert fake.calls == 4  # failures are not cached
-
-        monkeypatch.setattr(auth, "CACHE_TTL_S", -1.0)
-        monkeypatch.setattr(auth, "_cache", {})
-        await auth.verify_supabase_token("good")
-        await auth.verify_supabase_token("good")
-        assert fake.calls == 6  # expired entries are re-verified
-    finally:
-        set_store(None)

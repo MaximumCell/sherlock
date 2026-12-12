@@ -1,4 +1,4 @@
-"""MemoryStore behaviour = the storage contract. SupabaseStore must match it."""
+"""MemoryStore behaviour = the storage contract. PostgresStore must match it (see test_store_pg.py)."""
 from sherlock_core.models import make_finding
 from sherlock_core.store import MemoryStore
 
@@ -68,64 +68,6 @@ def test_rate_limit():
 
 
 # ----------------------------------------------------------------------------- initial status (same_account)
-class _FakeTable:
-    """Just enough of the supabase query builder for `SupabaseStore.sync_correlations`."""
-
-    def __init__(self, rows):
-        self.rows, self._op, self._payload, self._filters = rows, "select", None, []
-
-    def select(self, *_):
-        self._op = "select"
-        return self
-
-    def insert(self, payload):
-        self._op, self._payload = "insert", payload
-        return self
-
-    def update(self, payload):
-        self._op, self._payload = "update", payload
-        return self
-
-    def delete(self):
-        self._op = "delete"
-        return self
-
-    def eq(self, k, v):
-        self._filters.append(lambda r: r.get(k) == v)
-        return self
-
-    def in_(self, k, vs):
-        self._filters.append(lambda r: r.get(k) in vs)
-        return self
-
-    def order(self, *_, **__):
-        return self
-
-    def range(self, *_):
-        return self
-
-    def execute(self):
-        match = [r for r in self.rows if all(f(r) for f in self._filters)]
-        if self._op == "insert":
-            new = [{"id": f"id{len(self.rows) + i}", "review_note": None, **p} for i, p in enumerate(self._payload)]
-            self.rows.extend(new)
-            return type("R", (), {"data": new})()
-        if self._op == "update":
-            for r in match:
-                r.update(self._payload)
-        if self._op == "delete":
-            self.rows[:] = [r for r in self.rows if r not in match]
-        return type("R", (), {"data": match})()
-
-
-def _supabase_store():
-    from sherlock_core.store import SupabaseStore
-    rows: list[dict] = []
-    s = SupabaseStore.__new__(SupabaseStore)
-    s.c = type("C", (), {"table": lambda self, name: _FakeTable(rows)})()
-    return s
-
-
 def _check_initial_status(s, cid):
     merge = {"type": "same_account", "corr_key": "m", "matched_value": "github:kit", "entities_involved": ["f1", "f2"],
              "confidence": 1.0, "evidence": ["one account"], "priority": 0.0, "status": "approved"}
@@ -150,19 +92,44 @@ def test_sync_correlations_initial_status_memory():
     _check_initial_status(s, _case(s))
 
 
-def test_sync_correlations_initial_status_supabase():
-    _check_initial_status(_supabase_store(), "case-1")
+# ----------------------------------------------------------------------------- accounts and read helpers (MemoryStore)
+def test_memory_accounts_and_sessions():
+    from datetime import UTC, datetime, timedelta
+    s = MemoryStore()
+    u = s.create_user(email="A@B.co", anonymous=False)
+    assert u["email"] == "a@b.co" and s.get_user_by_email("a@B.CO")["id"] == u["id"]
+    anon = s.create_user()
+    s.create_auth_session(anon["id"], "h1", datetime.now(UTC) + timedelta(days=1))
+    s.create_auth_session(anon["id"], "h2", datetime.now(UTC) - timedelta(days=1))
+    assert s.get_auth_session("h1")["user_id"] == anon["id"] and s.get_auth_session("h2") is None
+    s.touch_auth_session("h1")
+    s.delete_auth_session("h1")
+    assert s.get_auth_session("h1") is None
+    s.update_user(anon["id"], {"email": "n@x.io", "is_anonymous": False})
+    assert s.get_user(anon["id"])["is_anonymous"] is False
+    s.create_login_token("t1", "A@B.co", anon["id"], datetime.now(UTC) + timedelta(minutes=5))
+    s.create_login_token("t2", "a@b.co", None, datetime.now(UTC) - timedelta(minutes=5))
+    assert s.consume_login_token("t1")["email"] == "a@b.co" and s.consume_login_token("t1") is None
+    assert s.consume_login_token("t2") is None
+    c = s.create_case([], owner_id=anon["id"])
+    assert s.reassign_cases(anon["id"], u["id"]) == 1 and s.get_case(c["id"])["owner_id"] == u["id"]
 
 
-def test_supabase_store_retries_once_when_the_connection_drops():
-    import httpx
-    from sherlock_core.store import _retry_transport
-    calls = []
-
-    def flaky(job_id):
-        calls.append(job_id)
-        if len(calls) == 1:
-            raise httpx.RemoteProtocolError("Server disconnected")
-        return {"id": job_id}
-
-    assert _retry_transport(flaky)("j1") == {"id": "j1"} and calls == ["j1", "j1"]
+def test_memory_read_helpers():
+    s = MemoryStore()
+    cid = s.create_case([], owner_id="u1")["id"]
+    other = s.create_case([], owner_id="u2")["id"]
+    s.enqueue_jobs([{"case_id": cid, "queue": "identity", "module": "m", "target_type": "username", "target_value": "x"}])
+    s.upsert_findings([make_finding(case_id=cid, identifier_type="username", identifier_value="x", source_tool="t",
+                                    platform="p")], cid)
+    s.insert_correlation({"type": "shared_email", "corr_key": "a", "entities_involved": [], "confidence": 1,
+                          "evidence": []}, cid)
+    s.insert_correlation({"type": "same_account", "corr_key": "b", "entities_involved": [], "confidence": 1,
+                          "evidence": []}, cid)
+    [row] = s.list_case_summaries("u1")
+    assert row["pending_reviews"] == 1 and row["found_count"] == 1 and row["jobs"][0]["status"] == "queued"
+    assert s.can_read_case(cid, "u1") and not s.can_read_case(cid, "u2")
+    s.log(cid, "a", "x")
+    s.log(other, "a", "x")
+    s.log(None, "a", "x")
+    assert [a["case_id"] for a in s.list_audit_for_user("u1")] == [cid]

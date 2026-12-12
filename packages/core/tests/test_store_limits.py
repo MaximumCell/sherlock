@@ -1,8 +1,8 @@
 """Store methods behind the search limits and the worker pool: claim exclusions, fair claim order,
-batch cancel, active batches, backlog counts, queue summaries, and the pre-0003 claim fallback."""
+batch cancel, active batches, backlog counts, queue summaries."""
 from datetime import UTC, datetime, timedelta
 
-from sherlock_core.store import MemoryStore, SupabaseStore, window_reset_s
+from sherlock_core.store import MemoryStore, window_reset_s
 
 
 def _job(case_id, module="m", queue="identity", batch="b1", **kw):
@@ -98,71 +98,3 @@ def test_count_queued_and_active_summary_hold_counts_only():
 def test_window_reset_is_within_the_window():
     assert 1 <= window_reset_s(600) <= 601
     assert 1 <= window_reset_s(86400) <= 86401
-
-
-# ----------------------------------------------------------------------------- SupabaseStore claim
-class _Exec:
-    def __init__(self, fn):
-        self.fn = fn
-
-    def execute(self):
-        return self.fn()
-
-
-class _Res:
-    def __init__(self, data):
-        self.data = data
-
-
-class _FakeClient:
-    """rpc('claim_job') as an older database without p_exclude_modules; records job updates."""
-
-    def __init__(self, new_schema: bool, job: dict | None):
-        self.new_schema, self.job, self.calls, self.updates = new_schema, job, [], []
-
-    def rpc(self, name, params):
-        self.calls.append(params)
-
-        def run():
-            if "p_exclude_modules" in params and not self.new_schema:
-                raise RuntimeError("{'code': 'PGRST202', 'message': 'Could not find the function public.claim_job'}")
-            return _Res([dict(self.job)] if self.job else [])
-        return _Exec(run)
-
-    def table(self, name):
-        client = self
-
-        class Q:
-            def update(self, payload):
-                client.updates.append(payload)
-                return self
-
-            def eq(self, *a):
-                return self
-
-            def execute(self):
-                return _Res([])
-        return Q()
-
-
-def _sb(client):
-    s = SupabaseStore.__new__(SupabaseStore)
-    s.c = client
-    return s
-
-
-def test_supabase_claim_sends_exclusions():
-    client = _FakeClient(True, {"id": "j1", "module": "github", "attempts": 1})
-    assert _sb(client).claim_job("identity", "w", ["whatsmyname"])["id"] == "j1"
-    assert client.calls[0]["p_exclude_modules"] == ["whatsmyname"]
-
-
-def test_supabase_claim_falls_back_before_the_migration_and_hands_back_excluded_jobs():
-    client = _FakeClient(False, {"id": "j1", "module": "whatsmyname", "attempts": 2})
-    s = _sb(client)
-    assert s.claim_job("identity", "w", ["whatsmyname"]) is None
-    assert "p_exclude_modules" not in client.calls[-1]
-    assert client.updates == [{"status": "queued", "locked_by": None, "attempts": 1}]
-    client.job = {"id": "j2", "module": "github", "attempts": 1}
-    assert s.claim_job("identity", "w", ["whatsmyname"])["id"] == "j2"
-    assert len(client.calls) == 3          # remembers the old schema: no second failed attempt

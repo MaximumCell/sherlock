@@ -1,16 +1,14 @@
 """Storage layer. Everything that touches the database goes through a `Store`.
 
-`SupabaseStore` talks to Supabase (PostgREST + RPC) with the service key.
-`MemoryStore` implements the same behaviour in memory for offline tests.
+`PostgresStore` (store_pg.py) talks to our own Postgres. `MemoryStore` implements the same
+behaviour in memory for offline tests.
 
 Use `get_store()` in application code; tests call `set_store(MemoryStore())`.
 """
 from __future__ import annotations
 
 import copy
-import functools
 import logging
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,7 +19,6 @@ from sherlock_core.models import finding_key, now_iso
 log = logging.getLogger("sherlock.store")
 
 Row = dict[str, Any]
-PAGE = 1000  # PostgREST caps responses at 1000 rows
 
 
 def _discriminator(f: Row) -> str:
@@ -195,7 +192,49 @@ class Store:
         """Number of queued or running jobs."""
         raise NotImplementedError
 
-    # ---- object storage (uploaded photos; service key, so Storage policies do not apply)
+    # ---- accounts and sessions (our own auth; only the sha256 of a token is ever stored)
+    def create_user(self, *, email: str | None = None, anonymous: bool = True) -> Row:
+        """A new user (email stored lower-case). Returns `{id, email, email_verified_at, is_anonymous, created_at}`."""
+        raise NotImplementedError
+    def get_user(self, user_id: str) -> Row | None: raise NotImplementedError
+    def get_user_by_email(self, email: str) -> Row | None:
+        """Case-insensitive lookup."""
+        raise NotImplementedError
+    def update_user(self, user_id: str, fields: Row) -> Row | None:
+        """Update `email` (lower-cased), `email_verified_at` and/or `is_anonymous`. Returns the row."""
+        raise NotImplementedError
+    def create_auth_session(self, user_id: str, token_hash: str, expires_at: datetime | str) -> Row: raise NotImplementedError
+    def get_auth_session(self, token_hash: str) -> Row | None:
+        """`{user_id, is_anonymous, email, email_verified_at, expires_at}`, or None when the session is
+        missing or already expired."""
+        raise NotImplementedError
+    def touch_auth_session(self, token_hash: str) -> None:
+        """Set `last_used_at` to now."""
+        raise NotImplementedError
+    def delete_auth_session(self, token_hash: str) -> None: raise NotImplementedError
+    def create_login_token(self, token_hash: str, email: str, upgrade_user_id: str | None,
+                           expires_at: datetime | str) -> Row: raise NotImplementedError
+    def consume_login_token(self, token_hash: str) -> Row | None:
+        """Atomically mark a login token used and return it; None when it is missing, used or expired."""
+        raise NotImplementedError
+    def reassign_cases(self, from_user_id: str, to_user_id: str) -> int:
+        """Move every case owned by `from_user_id` to `to_user_id`. Returns how many moved."""
+        raise NotImplementedError
+
+    # ---- read helpers for the HTTP API
+    def list_case_summaries(self, owner_id: str, limit: int = 200) -> list[Row]:
+        """The owner's cases, newest first: `{case, jobs: [{status, progress, batch_id}], pending_reviews,
+        found_count}`. pending_reviews counts correlations with status 'pending' and type <> 'same_account';
+        found_count counts raw_findings with status 'found'."""
+        raise NotImplementedError
+    def can_read_case(self, case_id: str, user_id: str) -> bool:
+        """True when the case exists and is a demo case or owned by `user_id`."""
+        raise NotImplementedError
+    def list_audit_for_user(self, user_id: str, case_id: str | None = None, limit: int = 500) -> list[Row]:
+        """Audit rows (newest first) of cases `user_id` can read; rows without a case are never returned."""
+        raise NotImplementedError
+
+    # ---- object storage (uploaded photos)
     def download_object(self, bucket: str, path: str, *, max_bytes: int) -> bytes:
         """The object's bytes. Raises LookupError when it does not exist and ValueError when it is
         larger than `max_bytes` (never returns more than that)."""
@@ -206,6 +245,9 @@ class Store:
         raise NotImplementedError
     def delete_objects(self, bucket: str, paths: list[str]) -> int:
         """Delete objects (missing ones are ignored). Returns how many were deleted."""
+        raise NotImplementedError
+    def put_object(self, bucket: str, path: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+        """Store (or replace) an object."""
         raise NotImplementedError
 
     def search_stats(self, since: str, *, max_rows: int = 20000) -> Row:
@@ -266,12 +308,6 @@ def _distinct_batches(rows: list[Row]) -> list[Row]:
     return list(out.values())
 
 
-def _missing_function(e: Exception) -> bool:
-    """PostgREST could not find a function with the arguments sent (PGRST202), i.e. an older schema."""
-    text = f"{getattr(e, 'code', '')} {e}"
-    return "PGRST202" in text or "Could not find the function" in text
-
-
 def window_reset_s(window_s: int) -> int:
     """Seconds until the current fixed window of `window_s` seconds ends (at least 1)."""
     now = datetime.now(UTC).timestamp()
@@ -297,7 +333,7 @@ _SAFE_Q = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._
 
 
 def safe_query(q: str | None) -> str:
-    """A search box value reduced to characters that are safe inside a PostgREST filter."""
+    """A search box value reduced to a short run of plain characters (letters, digits, `@._+-`)."""
     return "".join(ch for ch in (q or "") if ch in _SAFE_Q)[:120]
 
 
@@ -325,392 +361,6 @@ def _stale(key: str, row: Row, wanted: dict[str, Row]) -> bool:
     return row.get("status") == "pending" or (row.get("type") == "same_account" and row.get("status") == "approved")
 
 
-class SupabaseStore(Store):
-    def __init__(self, url: str | None = None, key: str | None = None):
-        url, key = url or config.SUPABASE_URL, key or config.SUPABASE_SERVICE_KEY
-        if not url or not key:
-            raise RuntimeError("SUPABASE_URL / SUPABASE_SERVICE_KEY are not set")
-        from supabase import create_client
-        self.c = create_client(url, key)
-
-    def _t(self, name: str):
-        return self.c.table(name)
-
-    @staticmethod
-    def _all(query) -> list[Row]:
-        rows: list[Row] = []
-        start = 0
-        while True:
-            page = query.range(start, start + PAGE - 1).execute().data or []
-            rows.extend(page)
-            if len(page) < PAGE:
-                return rows
-            start += PAGE
-
-    @staticmethod
-    def _one(res) -> Row | None:
-        return res.data[0] if res.data else None
-
-    # ---- cases
-    def create_case(self, identifiers, *, owner_id=None, title=None, tags=None):
-        row = {"identifiers": identifiers, "owner_id": owner_id, "title": title, "tags": tags or []}
-        return self._t("cases").insert(row).execute().data[0]
-
-    def get_case(self, case_id):
-        return self._one(self._t("cases").select("*").eq("id", case_id).execute())
-
-    def list_cases(self, owner_id):
-        q = self._t("cases").select("*").order("created_at", desc=True)
-        q = q.eq("owner_id", owner_id) if owner_id else q.is_("owner_id", "null")
-        return self._all(q)
-
-    def update_case(self, case_id, fields):
-        return self._one(self._t("cases").update(fields).eq("id", case_id).execute())
-
-    def delete_case(self, case_id):
-        self._t("cases").delete().eq("id", case_id).execute()
-        try:
-            self.detach_case_searches(case_id)
-        except Exception as e:  # search_log missing (0002_admin.sql not applied yet): deletion still counts
-            log.warning("could not detach search_log rows of case %s: %s", case_id, type(e).__name__)
-
-    # ---- findings
-    def upsert_findings(self, findings, case_id, job_id=None):
-        if not findings:
-            return []
-        dedup: dict[str, Row] = {}
-        for f in findings:
-            row = prepare_finding(f, case_id, job_id)
-            dedup[row["finding_key"]] = row
-        rows = list(dedup.values())
-        out: list[Row] = []
-        for i in range(0, len(rows), 500):
-            res = self._t("raw_findings").upsert(rows[i:i + 500], on_conflict="case_id,finding_key").execute()
-            out.extend(res.data or [])
-        return out
-
-    def list_findings(self, case_id, *, status=None, curated=None):
-        q = self._t("raw_findings").select("*").eq("case_id", case_id)
-        if status:
-            q = q.eq("status", status)
-        if curated is not None:
-            q = q.eq("curated", curated)
-        return self._all(q.order("collected_at"))
-
-    def set_curated(self, finding_id, curated):
-        return self._one(self._t("raw_findings").update({"curated": curated}).eq("id", finding_id).execute())
-
-    def get_finding(self, finding_id):
-        return self._one(self._t("raw_findings").select("*").eq("id", finding_id).execute())
-
-    # ---- correlations
-    def sync_correlations(self, case_id, corrs):
-        existing = {r["corr_key"]: r for r in self.list_correlations(case_id)}
-        wanted = {c["corr_key"]: c for c in corrs}
-        new_rows = [
-            {**{k: c.get(k) for k in _CORR_ENGINE_FIELDS}, **_initial_status(c), "corr_key": k, "case_id": case_id}
-            for k, c in wanted.items() if k not in existing
-        ]
-        if new_rows:
-            self._t("correlations").insert(new_rows).execute()
-        for k, c in wanted.items():
-            old = existing.get(k)
-            if old and any(old.get(f) != c.get(f) for f in _CORR_ENGINE_FIELDS):
-                self._t("correlations").update({f: c.get(f) for f in _CORR_ENGINE_FIELDS}).eq("id", old["id"]).execute()
-        stale = [r["id"] for k, r in existing.items() if _stale(k, r, wanted)]
-        for i in range(0, len(stale), 100):
-            self._t("correlations").delete().in_("id", stale[i:i + 100]).execute()
-        return self.list_correlations(case_id)
-
-    def insert_correlation(self, corr, case_id):
-        return self._t("correlations").insert({**corr, "case_id": case_id}).execute().data[0]
-
-    def list_correlations(self, case_id, *, status=None):
-        q = self._t("correlations").select("*").eq("case_id", case_id)
-        if status:
-            q = q.eq("status", status)
-        return self._all(q.order("priority", desc=True))
-
-    def set_correlation_status(self, correlation_id, status, note=None):
-        upd: Row = {"status": status, "reviewed_at": None if status == "pending" else now_iso()}
-        if note is not None:
-            upd["review_note"] = note
-        return self._one(self._t("correlations").update(upd).eq("id", correlation_id).execute())
-
-    def get_correlation(self, correlation_id):
-        return self._one(self._t("correlations").select("*").eq("id", correlation_id).execute())
-
-    # ---- entities
-    def upsert_entities(self, case_id, entities):
-        if not entities:
-            return
-        rows = [{**e, "case_id": case_id} for e in entities]
-        self._t("entities").upsert(rows, on_conflict="case_id,kind,value", ignore_duplicates=True).execute()
-
-    def list_entities(self, case_id):
-        return self._all(self._t("entities").select("*").eq("case_id", case_id).order("first_seen"))
-
-    def mark_entity_scanned(self, case_id, kind, value):
-        self._t("entities").update({"scanned": True}).eq("case_id", case_id).eq("kind", kind).eq("value", value).execute()
-
-    # ---- jobs
-    def enqueue_jobs(self, jobs):
-        return self._t("jobs").insert(jobs).execute().data if jobs else []
-
-    _legacy_claim = False   # 0003_limits.sql not applied: claim_job has no p_exclude_modules yet
-
-    def claim_job(self, queue, worker, exclude_modules=()):
-        params: Row = {"p_queue": queue, "p_worker": worker, "p_stale_seconds": config.JOB_STALE_SECONDS}
-        exclude = sorted(set(exclude_modules))
-        if not self._legacy_claim:
-            try:
-                res = self.c.rpc("claim_job", {**params, "p_exclude_modules": exclude}).execute()
-                return res.data[0] if res.data else None
-            except Exception as e:
-                if not _missing_function(e):
-                    raise
-                log.warning("claim_job has no p_exclude_modules (run 0003_limits.sql); using the old claim")
-                self._legacy_claim = True
-        res = self.c.rpc("claim_job", params).execute()
-        job = res.data[0] if res.data else None
-        if job and job["module"] in exclude:
-            # Old claim cannot skip modules: hand the job straight back, as if never claimed.
-            self._t("jobs").update({"status": "queued", "locked_by": None, "attempts": max(0, job["attempts"] - 1)}) \
-                .eq("id", job["id"]).eq("status", "running").execute()
-            return None
-        return job
-
-    def heartbeat(self, job_id, progress=None, note=None):
-        upd: Row = {"heartbeat_at": now_iso()}
-        if progress is not None:
-            upd["progress"] = max(0, min(100, int(progress)))
-        if note is not None:
-            upd["progress_note"] = note
-        self._t("jobs").update(upd).eq("id", job_id).eq("status", "running").execute()
-
-    def complete_job(self, job_id, result):
-        self._t("jobs").update({
-            "status": "succeeded", "progress": 100, "result": result,
-            "finished_at": now_iso(), "locked_by": None,
-        }).eq("id", job_id).execute()
-
-    def fail_job(self, job_id, error, *, retry=True, delay_s=15):
-        job = self.get_job(job_id)
-        if not job:
-            return None
-        if retry and job["attempts"] < job["max_attempts"]:
-            upd: Row = {
-                "status": "queued", "error": error[:2000], "locked_by": None,
-                "run_after": (datetime.now(UTC) + timedelta(seconds=delay_s * job["attempts"])).isoformat(),
-            }
-        else:
-            upd = {"status": "failed", "error": error[:2000], "finished_at": now_iso(), "locked_by": None}
-        return self._one(self._t("jobs").update(upd).eq("id", job_id).execute())
-
-    def get_job(self, job_id):
-        return self._one(self._t("jobs").select("*").eq("id", job_id).execute())
-
-    def cancel_job(self, job_id):
-        self._t("jobs").update({
-            "status": "cancelled", "finished_at": now_iso(), "locked_by": None,
-        }).eq("id", job_id).in_("status", ["queued", "running"]).execute()
-        return self.get_job(job_id)
-
-    def list_jobs(self, case_id, *, active_only=False):
-        q = self._t("jobs").select("*").eq("case_id", case_id)
-        if active_only:
-            q = q.in_("status", ["queued", "running"])
-        return self._all(q.order("created_at", desc=True))
-
-    def cancel_batch(self, case_id, batch_id):
-        return self._t("jobs").update({
-            "status": "cancelled", "finished_at": now_iso(), "locked_by": None,
-        }).eq("case_id", case_id).eq("batch_id", batch_id).in_("status", ["queued", "running"]).execute().data or []
-
-    def active_batches(self, owner_id):
-        rows = (self._t("jobs").select("case_id,batch_id,created_at,cases!inner(owner_id)")
-                .eq("cases.owner_id", owner_id).in_("status", ["queued", "running"])
-                .order("created_at").limit(500).execute().data or [])
-        return _distinct_batches(rows)
-
-    def count_queued(self, queue):
-        res = self._t("jobs").select("id", count="exact").eq("queue", queue).eq("status", "queued").limit(1).execute()
-        return int(res.count or 0)
-
-    def active_job_summary(self, queues):
-        if not queues:
-            return []
-        return (self._t("jobs").select("case_id,queue,status,created_at").in_("queue", list(queues))
-                .in_("status", ["queued", "running"]).order("created_at").limit(2000).execute().data or [])
-
-    def queued_queues(self):
-        rows = self._t("jobs").select("queue").eq("status", "queued").limit(200).execute().data or []
-        return {r["queue"] for r in rows}
-
-    # ---- misc
-    def log(self, case_id, action, actor, detail=None):
-        self._t("audit_log").insert({
-            "case_id": case_id, "action": action, "actor": actor, "detail": detail or {},
-        }).execute()
-
-    def list_audit(self, case_id=None, limit=200):
-        q = self._t("audit_log").select("*").order("created_at", desc=True).limit(limit)
-        if case_id:
-            q = q.eq("case_id", case_id)
-        return q.execute().data or []
-
-    def hit_rate_limit(self, key, window_s, limit):
-        res = self.c.rpc("hit_rate_limit", {"p_key": key, "p_window_seconds": window_s, "p_limit": limit}).execute()
-        return bool(res.data)
-
-    def rate_limit_count(self, key, window_s):
-        row = self._one(self._t("rate_limits").select("count").eq("key", key)
-                        .eq("window_start", _window_start(window_s).isoformat()).execute())
-        return int(row["count"]) if row else 0
-
-    # ---- operator panel
-    def touch_session(self, user_id, *, is_anonymous, email=None, ip_hash=None, country=None, user_agent=None):
-        row: Row = {"user_id": user_id, "is_anonymous": is_anonymous, "email": email, "last_seen": now_iso()}
-        for k, v in (("ip_hash", ip_hash), ("country", country),
-                     ("user_agent", user_agent[:USER_AGENT_MAX] if user_agent else None)):
-            if v is not None:
-                row[k] = v
-        self._t("visitor_sessions").upsert(row, on_conflict="user_id", default_to_null=False).execute()
-
-    def get_session(self, user_id):
-        if not _is_uuid(user_id):
-            return None
-        return self._one(self._t("visitor_sessions").select("*").eq("user_id", user_id).execute())
-
-    def list_sessions(self, *, q=None, blocked=None, user_ids=None, active_since=None, limit=50, offset=0):
-        query = self._t("visitor_sessions").select("*")
-        q = safe_query(q)
-        if q:
-            ors = [f"email.ilike.*{q}*", f"ip_hash.eq.{q}"]
-            if _is_uuid(q):
-                ors.append(f"user_id.eq.{q}")
-            query = query.or_(",".join(ors))
-        if blocked is not None:
-            query = query.eq("blocked", blocked)
-        if user_ids is not None:
-            if not user_ids:
-                return []
-            query = query.in_("user_id", user_ids)
-        if active_since:
-            query = query.gte("last_seen", active_since)
-        query = query.order("last_seen", desc=True)
-        if limit > PAGE:
-            return self._all(query)[offset:offset + limit]
-        return query.range(offset, offset + limit - 1).execute().data or []
-
-    def set_session_blocked(self, user_id, blocked, reason=None):
-        if not _is_uuid(user_id):
-            return None
-        upd: Row = ({"blocked": True, "blocked_at": now_iso(), "blocked_reason": reason} if blocked
-                    else {"blocked": False, "blocked_at": None, "blocked_reason": None})
-        return self._one(self._t("visitor_sessions").update(upd).eq("user_id", user_id).execute())
-
-    def log_search(self, row):
-        # visitor counters are kept by the trg_search_log_counts trigger (0002_admin.sql)
-        return self._t("search_log").insert(_search_row(row)).execute().data[0]
-
-    def list_searches(self, *, since=None, outcome=None, target_type=None, q=None, user_id=None,
-                      before_id=None, limit=50):
-        query = self._t("search_log").select("*")
-        if since:
-            query = query.gte("created_at", since)
-        if outcome:
-            query = query.eq("outcome", outcome)
-        if target_type:
-            query = query.eq("target_type", target_type)
-        q = safe_query(q)
-        if q:
-            query = query.ilike("target_value", f"%{q}%")
-        if user_id:
-            if not _is_uuid(user_id):
-                return []
-            query = query.eq("user_id", user_id)
-        if before_id is not None:
-            query = query.lt("id", before_id)
-        query = query.order("id", desc=True)
-        if limit > PAGE:
-            return self._all(query)[:limit]
-        return query.limit(limit).execute().data or []
-
-    def detach_case_searches(self, case_id):
-        self._t("search_log").update({"case_id": None}).eq("case_id", case_id).execute()
-
-    def purge_search_log(self, days=90):
-        res = self.c.rpc("purge_old_search_log", {"p_days": days}).execute()
-        return int(res.data or 0)
-
-    def get_setting(self, key, default=None):
-        row = self._one(self._t("app_settings").select("value").eq("key", key).execute())
-        return default if row is None or row.get("value") is None else row["value"]
-
-    def set_setting(self, key, value, updated_by=None):
-        self._t("app_settings").upsert({"key": key, "value": value, "updated_at": now_iso(),
-                                        "updated_by": updated_by}, on_conflict="key").execute()
-
-    def case_overview(self, owner_id):
-        cases = self._all(self._t("cases").select("id,title,identifiers,status,created_at,archived_at")
-                          .eq("owner_id", owner_id).order("created_at", desc=True))
-        ids = [c["id"] for c in cases]
-        jobs: dict[str, int] = {}
-        found: dict[str, int] = {}
-        for i in range(0, len(ids), 100):
-            chunk = ids[i:i + 100]
-            for r in self._all(self._t("jobs").select("case_id").in_("case_id", chunk)):
-                jobs[r["case_id"]] = jobs.get(r["case_id"], 0) + 1
-            for r in self._all(self._t("raw_findings").select("case_id").in_("case_id", chunk).eq("status", "found")):
-                found[r["case_id"]] = found.get(r["case_id"], 0) + 1
-        return [{**c, "job_count": jobs.get(c["id"], 0), "found_count": found.get(c["id"], 0)} for c in cases]
-
-    def count_cases(self):
-        res = self._t("cases").select("id", count="exact").eq("is_demo", False).limit(1).execute()
-        return int(res.count or 0)
-
-    def count_active_jobs(self):
-        res = self._t("jobs").select("id", count="exact").in_("status", ["queued", "running"]).limit(1).execute()
-        return int(res.count or 0)
-
-
-    # ---- object storage
-    @staticmethod
-    def _storage_missing(e: Exception) -> bool:
-        text = f"{getattr(e, 'status', '')} {getattr(e, 'code', '')} {e}".lower()
-        return "not found" in text or "404" in text
-
-    def download_object(self, bucket, path, *, max_bytes):
-        try:
-            data = self.c.storage.from_(bucket).download(path)
-        except Exception as e:
-            if self._storage_missing(e):
-                raise LookupError(f"{bucket}/{path} does not exist") from e
-            raise
-        if len(data) > max_bytes:   # the bucket's file_size_limit normally prevents this
-            raise ValueError(f"larger than {max_bytes} bytes")
-        return bytes(data)
-
-    def create_signed_url(self, bucket, path, expires_s):
-        try:
-            res = self.c.storage.from_(bucket).create_signed_url(path, int(expires_s))
-        except Exception as e:
-            if self._storage_missing(e):
-                raise LookupError(f"{bucket}/{path} does not exist") from e
-            raise
-        url = (res or {}).get("signedURL") or (res or {}).get("signedUrl")
-        if not url:
-            raise LookupError(f"{bucket}/{path} does not exist")
-        return str(url)
-
-    def delete_objects(self, bucket, paths):
-        if not paths:
-            return 0
-        removed = self.c.storage.from_(bucket).remove(list(paths))
-        return len(removed or [])
-
-
 class MemoryStore(Store):
     """In-memory Store with the same semantics, for offline tests."""
 
@@ -726,6 +376,9 @@ class MemoryStore(Store):
         self.search_log: list[Row] = []
         self.settings: dict[str, Row] = {}
         self.objects: dict[tuple[str, str], bytes] = {}   # (bucket, path) -> bytes
+        self.users: dict[str, Row] = {}
+        self.auth_sessions: dict[str, Row] = {}
+        self.login_tokens: dict[str, Row] = {}
         self._purged = 0
         self.stale_seconds = config.JOB_STALE_SECONDS
 
@@ -1075,9 +728,113 @@ class MemoryStore(Store):
     def count_active_jobs(self):
         return sum(1 for j in self.jobs.values() if j["status"] in ("queued", "running"))
 
+    # ---- accounts and sessions
+    @staticmethod
+    def _iso(value: datetime | str) -> str:
+        return value.isoformat() if isinstance(value, datetime) else str(value)
+
+    def create_user(self, *, email=None, anonymous=True):
+        email = email.strip().lower() if email else None
+        if email and self.get_user_by_email(email):
+            raise ValueError("email already registered")
+        row = {"id": self._id(), "email": email, "email_verified_at": None, "is_anonymous": anonymous,
+               "created_at": now_iso()}
+        self.users[row["id"]] = row
+        return copy.deepcopy(row)
+
+    def get_user(self, user_id):
+        return self._cp(self.users.get(user_id))
+
+    def get_user_by_email(self, email):
+        email = (email or "").strip().lower()
+        return next((copy.deepcopy(u) for u in self.users.values() if email and u["email"] == email), None)
+
+    def update_user(self, user_id, fields):
+        u = self.users.get(user_id)
+        if u is None:
+            return None
+        fields = {k: v for k, v in fields.items() if k in ("email", "email_verified_at", "is_anonymous")}
+        if fields.get("email"):
+            fields["email"] = fields["email"].strip().lower()
+            other = self.get_user_by_email(fields["email"])
+            if other and other["id"] != user_id:
+                raise ValueError("email already registered")
+        if "email_verified_at" in fields and fields["email_verified_at"] is not None:
+            fields["email_verified_at"] = self._iso(fields["email_verified_at"])
+        u.update(fields)
+        return copy.deepcopy(u)
+
+    def create_auth_session(self, user_id, token_hash, expires_at):
+        row = {"token_hash": token_hash, "user_id": user_id, "created_at": now_iso(),
+               "expires_at": self._iso(expires_at), "last_used_at": None}
+        self.auth_sessions[token_hash] = row
+        return copy.deepcopy(row)
+
+    def get_auth_session(self, token_hash):
+        sess = self.auth_sessions.get(token_hash)
+        if sess is None or datetime.fromisoformat(sess["expires_at"]) <= datetime.now(UTC):
+            return None
+        user = self.users.get(sess["user_id"])
+        if user is None:
+            return None
+        return {"user_id": user["id"], "is_anonymous": user["is_anonymous"], "email": user["email"],
+                "email_verified_at": user["email_verified_at"], "expires_at": sess["expires_at"]}
+
+    def touch_auth_session(self, token_hash):
+        if token_hash in self.auth_sessions:
+            self.auth_sessions[token_hash]["last_used_at"] = now_iso()
+
+    def delete_auth_session(self, token_hash):
+        self.auth_sessions.pop(token_hash, None)
+
+    def create_login_token(self, token_hash, email, upgrade_user_id, expires_at):
+        row = {"token_hash": token_hash, "email": email.strip().lower(), "upgrade_user_id": upgrade_user_id,
+               "created_at": now_iso(), "expires_at": self._iso(expires_at), "used_at": None}
+        self.login_tokens[token_hash] = row
+        return copy.deepcopy(row)
+
+    def consume_login_token(self, token_hash):
+        row = self.login_tokens.get(token_hash)
+        if row is None or row["used_at"] is not None or datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
+            return None
+        row["used_at"] = now_iso()
+        return copy.deepcopy(row)
+
+    def reassign_cases(self, from_user_id, to_user_id):
+        moved = [c for c in self.cases.values() if c["owner_id"] == from_user_id]
+        for c in moved:
+            c.update(owner_id=to_user_id, updated_at=now_iso())
+        return len(moved)
+
+    # ---- read helpers for the HTTP API
+    def list_case_summaries(self, owner_id, limit=200):
+        out = []
+        for c in self.list_cases(owner_id)[:limit]:
+            cid = c["id"]
+            jobs = sorted((j for j in self.jobs.values() if j["case_id"] == cid),
+                          key=lambda j: j["created_at"], reverse=True)
+            out.append({
+                "case": c,
+                "jobs": [{k: j.get(k) for k in ("status", "progress", "batch_id")} for j in jobs],
+                "pending_reviews": sum(1 for r in self.correlations.values() if r["case_id"] == cid
+                                       and r["status"] == "pending" and r["type"] != "same_account"),
+                "found_count": sum(1 for f in self.findings.values()
+                                   if f["case_id"] == cid and f["status"] == "found"),
+            })
+        return out
+
+    def can_read_case(self, case_id, user_id):
+        c = self.cases.get(case_id)
+        return bool(c and (c.get("is_demo") or (user_id and c.get("owner_id") == user_id)))
+
+    def list_audit_for_user(self, user_id, case_id=None, limit=500):
+        rows = [a for a in self.audit if a["case_id"] and (case_id is None or a["case_id"] == case_id)
+                and self.can_read_case(a["case_id"], user_id)]
+        return copy.deepcopy(rows[::-1][:limit])
+
     # ---- object storage
-    def put_object(self, bucket: str, path: str, data: bytes) -> None:
-        """Tests: what a browser upload would have stored."""
+    def put_object(self, bucket, path, data, content_type="application/octet-stream"):
+        """Tests: what an upload would have stored."""
         self.objects[(bucket, path)] = bytes(data)
 
     def download_object(self, bucket, path, *, max_bytes):
@@ -1102,33 +859,16 @@ class MemoryStore(Store):
 
 
 
-def _retry_transport(fn):
-    """Retry once when the HTTP connection broke ("Server disconnected"): pooled connections
-    the database side has already closed fail on first use, most often under concurrent jobs."""
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        import httpx
-        try:
-            return fn(*args, **kwargs)
-        except httpx.TransportError as e:
-            log.warning("database connection dropped (%s); retrying once", type(e).__name__)
-            time.sleep(0.3)
-            return fn(*args, **kwargs)
-    return wrapper
-
-
-for _name, _fn in list(vars(SupabaseStore).items()):
-    if callable(_fn) and not _name.startswith("_"):
-        setattr(SupabaseStore, _name, _retry_transport(_fn))
-
-
 _store: Store | None = None
 
 
 def get_store() -> Store:
     global _store
     if _store is None:
-        _store = SupabaseStore()
+        if not config.DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is not set")
+        from sherlock_core.store_pg import PostgresStore
+        _store = PostgresStore(config.DATABASE_URL)
     return _store
 
 

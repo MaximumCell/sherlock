@@ -104,7 +104,7 @@ def test_agent_prompt_keeps_the_boundaries_and_drops_spiderfoot():
 @respx.mock
 async def test_poke_signs_the_body_and_targets_each_queue(monkeypatch):
     monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", {"identity": "http://id.test/", "infra": "http://infra.test", "media": ""})
+    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://id.test/", "infra": "http://infra.test", "media": ""})
     identity = respx.post("http://id.test/wake").mock(return_value=httpx.Response(202))
     infra = respx.post("http://infra.test/wake").mock(return_value=httpx.Response(202))
 
@@ -119,7 +119,7 @@ async def test_poke_signs_the_body_and_targets_each_queue(monkeypatch):
 @respx.mock
 async def test_poke_never_raises(monkeypatch):
     monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", {"identity": "http://id.test", "infra": "http://infra.test", "media": ""})
+    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://id.test", "infra": "http://infra.test", "media": ""})
     respx.post("http://id.test/wake").mock(side_effect=httpx.ReadTimeout("cold start"))
     ok = respx.post("http://infra.test/wake").mock(return_value=httpx.Response(500))
     await wake.poke_workers(["identity", "infra"])  # a cold or broken worker is not an error
@@ -137,7 +137,7 @@ def test_a_failed_poke_does_not_fail_the_request(client, store, as_anon, monkeyp
         await wake.poke_workers(queues)
 
     monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cret")
-    monkeypatch.setattr(config, "WORKER_URLS", {"identity": "http://127.0.0.1:9", "infra": "", "media": ""})
+    monkeypatch.setattr(config, "WORKER_URLS", raising=False, value={"identity": "http://127.0.0.1:9", "infra": "", "media": ""})
     monkeypatch.setattr(wake, "WAKE_TIMEOUT_S", 0.2)
     client.app.dependency_overrides[get_waker] = lambda: broken
     r = client.post("/cases", headers=as_anon, json={"identifiers": [{"type": "username", "value": "octocat"}]})

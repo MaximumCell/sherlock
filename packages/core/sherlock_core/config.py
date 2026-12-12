@@ -11,16 +11,18 @@ def env(name: str, default: str = "") -> str:
 
 
 # --- storage
-SUPABASE_URL = env("SUPABASE_URL")
-SUPABASE_SERVICE_KEY = env("SUPABASE_SERVICE_KEY")
+# Our own Postgres, e.g. postgresql://sherlock:secret@postgres:5432/sherlock
+DATABASE_URL = env("DATABASE_URL")
+# Uploaded photos live on disk here; the server hands out HMAC-signed URLs for them.
+MEDIA_DIR = env("MEDIA_DIR", "./data/media")
+# Public base URL of this server without a trailing slash, e.g. https://api.example.com
+PUBLIC_BASE_URL = env("PUBLIC_BASE_URL").rstrip("/")
 
 # --- services
-# Shared secret used by the gateway to sign wake calls to workers (HMAC-SHA256).
+# Secret for signed media URLs and the hashed client origin (HMAC-SHA256).
 INTERNAL_SECRET = env("INTERNAL_SECRET")
-# Public base URL of each worker, e.g. WORKER_URL_IDENTITY=https://sherlock-worker-identity.onrender.com
-WORKER_URLS = {q: env(f"WORKER_URL_{q.upper()}") for q in ("identity", "infra", "media")}
-# Which queue this worker process serves.
-WORKER_QUEUE = env("WORKER_QUEUE", "identity")
+# Queues this process drains (comma-separated).
+QUEUES = [q.strip() for q in env("QUEUES", "identity,infra,media").split(",") if q.strip()]
 # Prefix for queue names, so a second deployment sharing the same database (e.g. a local copy
 # next to the live site) only runs its own jobs: QUEUE_PREFIX=local- gives local-identity, ...
 QUEUE_PREFIX = env("QUEUE_PREFIX")
@@ -28,6 +30,18 @@ FRONTEND_ORIGINS = [o.strip() for o in env("FRONTEND_ORIGINS").split(",") if o.s
 # Operator panel (/admin): comma-separated emails of signed-in, verified accounts that may use it.
 # Case-insensitive. Empty means nobody is an operator.
 ADMIN_EMAILS = frozenset(e.strip().lower() for e in env("ADMIN_EMAILS").split(",") if e.strip())
+
+# --- sign-in
+# Magic-link email. Without SMTP_HOST the link is only written to the server log.
+SMTP_HOST = env("SMTP_HOST")
+SMTP_PORT = int(env("SMTP_PORT", "587"))
+SMTP_USER = env("SMTP_USER")
+SMTP_PASSWORD = env("SMTP_PASSWORD")
+SMTP_FROM = env("SMTP_FROM")
+SMTP_STARTTLS = env("SMTP_STARTTLS", "true").lower() not in ("0", "false", "no", "off")
+SESSION_DAYS_ANON = int(env("SESSION_DAYS_ANON", "365"))
+SESSION_DAYS_USER = int(env("SESSION_DAYS_USER", "90"))
+LOGIN_TOKEN_MINUTES = int(env("LOGIN_TOKEN_MINUTES", "15"))
 
 # --- LLM
 MODEL_NAME = env("MODEL_NAME", "gemma-4-26b-a4b-it")

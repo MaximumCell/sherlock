@@ -29,7 +29,9 @@ Waker = Callable[[Iterable[str]], Awaitable[None]]
 
 async def poke_workers(queues: Iterable[str], *, client: httpx.AsyncClient | None = None) -> None:
     """POST {WORKER_URL_<QUEUE>}/wake for each queue. Never raises."""
-    targets = {q: config.WORKER_URLS.get(q.removeprefix(config.QUEUE_PREFIX), "") for q in sorted(set(queues))}
+    # TODO(phase2): workers run in-process now; this HTTP wake goes away (config.WORKER_URLS was removed).
+    worker_urls = getattr(config, "WORKER_URLS", {})
+    targets = {q: worker_urls.get(q.removeprefix(config.QUEUE_PREFIX), "") for q in sorted(set(queues))}
     targets = {q: url for q, url in targets.items() if url}
     if not targets:
         return

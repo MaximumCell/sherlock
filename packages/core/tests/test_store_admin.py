@@ -1,189 +1,30 @@
-"""Operator-panel storage contract (visitor_sessions, search_log, app_settings), run against BOTH stores.
-
-`SupabaseStore` runs on a small in-memory PostgREST fake that applies the same column defaults,
-the `trg_search_log_counts` trigger and the `purge_old_search_log` function as 0002_admin.sql.
-"""
+"""Operator-panel storage contract (visitor_sessions, search_log, app_settings), run against BOTH stores
+(`PostgresStore` needs a real Postgres: see conftest.py)."""
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sherlock_core.models import make_finding, now_iso
-from sherlock_core.store import MemoryStore, SupabaseStore, aggregate_searches, safe_query
+from sherlock_core.models import make_finding
+from sherlock_core.store import MemoryStore, aggregate_searches, safe_query
 
 U1 = "00000000-0000-4000-8000-000000000001"
 U2 = "00000000-0000-4000-8000-000000000002"
 U3 = "00000000-0000-4000-8000-000000000003"
 
 
-# ----------------------------------------------------------------------------- PostgREST fake
-class _Res:
-    def __init__(self, data, count=None):
-        self.data, self.count = data, count
-
-
-class _Query:
-    def __init__(self, db: _DB, table: str):
-        self.db, self.table, self.op, self.payload, self.filters = db, table, "select", None, []
-        self.cols: list[str] | None = None
-        self.count = None
-        self.order_by: list[tuple[str, bool]] = []
-        self.window: tuple[int, int] | None = None
-        self.on_conflict = ""
-
-    # builders
-    def select(self, *cols, count=None, head=None):
-        self.op, self.count = "select", count
-        joined = ",".join(cols)
-        self.cols = None if joined in ("", "*") else [c.strip() for c in joined.split(",")]
-        return self
-
-    def insert(self, payload):
-        self.op, self.payload = "insert", payload
-        return self
-
-    def upsert(self, payload, *, on_conflict="", default_to_null=True, **_):
-        self.op, self.payload, self.on_conflict = "upsert", payload, on_conflict
-        return self
-
-    def update(self, payload):
-        self.op, self.payload = "update", payload
-        return self
-
-    def delete(self):
-        self.op = "delete"
-        return self
-
-    # filters
-    def _f(self, fn):
-        self.filters.append(fn)
-        return self
-
-    def eq(self, k, v):
-        return self._f(lambda r: r.get(k) == v)
-
-    def gte(self, k, v):
-        return self._f(lambda r: r.get(k) is not None and r[k] >= v)
-
-    def lt(self, k, v):
-        return self._f(lambda r: r.get(k) is not None and r[k] < v)
-
-    def in_(self, k, vs):
-        return self._f(lambda r: r.get(k) in vs)
-
-    def ilike(self, k, pattern):
-        rx = re.compile("^" + re.escape(pattern).replace("%", ".*") + "$", re.I)
-        return self._f(lambda r: bool(rx.match(str(r.get(k) or ""))))
-
-    def or_(self, expr):
-        tests = []
-        for part in expr.split(","):
-            col, op, val = part.split(".", 2)
-            if op == "eq":
-                tests.append(lambda r, c=col, v=val: str(r.get(c)) == v)
-            elif op == "ilike":
-                rx = re.compile("^" + re.escape(val).replace(r"\*", ".*") + "$", re.I)
-                tests.append(lambda r, c=col, x=rx: bool(x.match(str(r.get(c) or ""))))
-            else:
-                raise AssertionError(f"fake does not know {op}")
-        return self._f(lambda r: any(t(r) for t in tests))
-
-    def order(self, col, desc=False):
-        self.order_by.append((col, desc))
-        return self
-
-    def range(self, a, b):
-        self.window = (a, b + 1)
-        return self
-
-    def limit(self, n):
-        self.window = (0, n)
-        return self
-
-    def execute(self):
-        rows = self.db.tables.setdefault(self.table, [])
-        if self.op in ("insert", "upsert"):
-            out = []
-            for p in self.payload if isinstance(self.payload, list) else [self.payload]:
-                key = self.on_conflict
-                old = next((r for r in rows if key and r.get(key) == p.get(key)), None) if self.op == "upsert" else None
-                if old is not None:
-                    old.update(p)
-                    out.append(dict(old))
-                    continue
-                new = {**self.db.defaults(self.table), **p}
-                rows.append(new)
-                self.db.after_insert(self.table, new)
-                out.append(dict(new))
-            return _Res(out)
-        match = [r for r in rows if all(f(r) for f in self.filters)]
-        if self.op == "update":
-            for r in match:
-                r.update(self.payload)
-            return _Res([dict(r) for r in match])
-        if self.op == "delete":
-            rows[:] = [r for r in rows if r not in match]
-            return _Res(match)
-        for col, desc in reversed(self.order_by):
-            match.sort(key=lambda r, c=col: (r.get(c) is None, r.get(c)), reverse=desc)
-        total = len(match)
-        if self.window:
-            match = match[self.window[0]:self.window[1]]
-        data = [dict(r) if self.cols is None else {c: r.get(c) for c in self.cols} for r in match]
-        return _Res(data, total if self.count else None)
-
-
-class _DB:
-    def __init__(self):
-        self.tables: dict[str, list[dict]] = {}
-        self.seq = 0
-
-    def defaults(self, table):
-        if table == "visitor_sessions":
-            return {"first_seen": now_iso(), "last_seen": now_iso(), "is_anonymous": True, "email": None,
-                    "ip_hash": None, "country": None, "user_agent": None, "search_count": 0, "refused_count": 0,
-                    "blocked": False, "blocked_at": None, "blocked_reason": None}
-        if table == "search_log":
-            self.seq += 1
-            return {"id": self.seq, "created_at": now_iso()}
-        if table == "app_settings":
-            return {"updated_at": now_iso(), "updated_by": None}
-        return {}
-
-    def after_insert(self, table, row):
-        if table == "search_log":        # trg_search_log_counts
-            for s in self.tables.get("visitor_sessions", []):
-                if s["user_id"] == row["user_id"]:
-                    s["search_count" if row["outcome"] == "accepted" else "refused_count"] += 1
-
-    def rpc(self, name, params):
-        assert name == "purge_old_search_log"
-        cutoff = (datetime.now(UTC) - timedelta(days=max(params["p_days"], 1))).isoformat()
-        rows = self.tables.setdefault("search_log", [])
-        keep = [r for r in rows if r["created_at"] >= cutoff]
-        n = len(rows) - len(keep)
-        rows[:] = keep
-        return type("RPC", (), {"execute": lambda self: _Res(n)})()
-
-
-def _supabase() -> SupabaseStore:
-    db = _DB()
-    s = SupabaseStore.__new__(SupabaseStore)
-    s.c = type("C", (), {"table": lambda self, name: _Query(db, name), "rpc": lambda self, n, p: db.rpc(n, p)})()
-    s._db = db  # type: ignore[attr-defined]
-    return s
-
-
-@pytest.fixture(params=["memory", "supabase"])
+@pytest.fixture(params=["memory", "postgres"])
 def s(request):
-    return MemoryStore() if request.param == "memory" else _supabase()
+    return MemoryStore() if request.param == "memory" else request.getfixturevalue("pg_store")
 
 
 def _age(s, days: float) -> None:
     """Make every stored search row `days` older (test helper reaching into either store)."""
-    rows = s.search_log if isinstance(s, MemoryStore) else s._db.tables["search_log"]
-    for r in rows:
+    if not isinstance(s, MemoryStore):
+        with s.pool.connection() as conn:
+            conn.execute("update search_log set created_at = created_at - make_interval(secs => %s)", [days * 86400])
+        return
+    for r in s.search_log:
         r["created_at"] = (datetime.fromisoformat(r["created_at"]) - timedelta(days=days)).isoformat()
 
 
@@ -328,14 +169,6 @@ def test_rate_limit_count_reads_without_counting():
     assert s.rate_limit_count("scan:global", 86400) == 2 == s.rate_limit_count("scan:global", 86400)
 
 
-def test_rate_limit_count_supabase_reads_current_window():
-    s = _supabase()
-    from sherlock_core.store import _window_start
-    s._db.tables["rate_limits"] = [{"key": "scan:global", "window_start": _window_start(86400).isoformat(), "count": 7},
-                                   {"key": "scan:global", "window_start": "2000-01-01T00:00:00+00:00", "count": 99}]
-    assert s.rate_limit_count("scan:global", 86400) == 7 and s.rate_limit_count("other", 86400) == 0
-
-
 def test_case_overview_is_metadata_only():
     s = MemoryStore()
     cid = s.create_case([{"type": "username", "value": "octocat"}], owner_id=U1, title="Me")["id"]
@@ -349,17 +182,3 @@ def test_case_overview_is_metadata_only():
                         "found_count"}
     assert row["job_count"] == 1 and row["found_count"] == 1
     assert s.count_cases() == 2 and s.count_active_jobs() == 1
-
-
-def test_case_overview_supabase():
-    s = _supabase()
-    t = s._db.tables
-    t["cases"] = [{"id": "c1", "owner_id": U1, "title": "Me", "identifiers": [], "status": "new",
-                   "created_at": "2026-01-01", "archived_at": None, "notes": "secret", "is_demo": False},
-                  {"id": "c2", "owner_id": U2, "title": "x", "identifiers": [], "status": "new",
-                   "created_at": "2026-01-02", "archived_at": None, "is_demo": True}]
-    t["jobs"] = [{"id": "j1", "case_id": "c1", "status": "running"}, {"id": "j2", "case_id": "c1", "status": "succeeded"}]
-    t["raw_findings"] = [{"id": "f1", "case_id": "c1", "status": "found"}, {"id": "f2", "case_id": "c1", "status": "error"}]
-    [row] = s.case_overview(U1)
-    assert "notes" not in row and row["job_count"] == 2 and row["found_count"] == 1
-    assert s.count_cases() == 1 and s.count_active_jobs() == 1

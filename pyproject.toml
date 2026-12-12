@@ -21,6 +21,7 @@ dev = [
     "respx>=0.21",
     "ruff>=0.8",
     "pyright>=1.1.390",
+    "pgserver>=0.1.4",
     "sherlock-core",
     "sherlock-gateway",
     "sherlock-worker",

@@ -40,6 +40,7 @@ _cache: dict[str, tuple[float, Principal]] = {}
 
 def _lookup(token: str) -> Principal | None:
     """Blocking call to Supabase Auth. None when the token is not valid."""
+    # TODO(phase2): replace Supabase token verification with Store.get_auth_session (no `.c` client any more)
     client = getattr(get_store(), "c", None)
     if client is None:
         raise RuntimeError("the configured store cannot verify tokens")

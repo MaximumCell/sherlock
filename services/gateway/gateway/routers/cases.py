@@ -184,7 +184,7 @@ def wake(case_id: str, principal: CurrentPrincipal, store: StoreDep,
     queues = sorted({j["queue"] for j in store.list_jobs(case_id, active_only=True) if j["status"] == "queued"})
     if queues:
         if not store.hit_rate_limit(f"wake:case:{case_id}", 60, 12):
-            raise HTTPException(429, "Too many wake requests; the workers have already been notified.")
+            raise HTTPException(429, "Too many wake requests; the queues have already been notified.")
         background.add_task(waker, queues)
     return {"queues": queues}
 

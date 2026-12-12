@@ -1,9 +1,9 @@
-"""Job planning and execution, shared by the gateway (plans) and the workers (run).
+"""Job planning and execution, planned by the gateway routes and run by the in-process drainers.
 
     plan_scan   one user action -> one batch of job rows (one per applicable module)
     run_job     run one claimed job: module -> findings -> correlation -> complete / fail
     drain       claim-run loop for one queue: a small pool of WORKER_CONCURRENCY jobs, at most one heavy
-    sign_wake   HMAC used by the gateway's wake call and verified by the worker
+    sign_wake   HMAC helper left over from the separate-worker design (no longer used by the server)
 
 See docs/CONTRACTS.md ("Jobs").
 """

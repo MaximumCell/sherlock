@@ -2,7 +2,7 @@
 
 **An OSINT investigation platform that keeps the facts in code and a human in the loop.** Give it a username, email, domain, IP, image, phone number, wallet address or a person's name. Deterministic collectors gather public data, a rule engine links it with confidence scores and evidence, and a person approves or rejects every link before it counts.
 
-It runs entirely on free tiers: four sleeping services on Render, Supabase Postgres and Vercel.
+It is one server (FastAPI) plus its own Postgres, which you run on a single machine with Docker; the web app is a static-friendly Next.js app that can sit on Vercel.
 
 ![Case overview with exposure score](apps/web/docs/screenshots/overview.png)
 
@@ -26,33 +26,34 @@ Sherlock is for **self-exposure checks, security research and authorised investi
 
 ```mermaid
 flowchart LR
-    B[Browser] -->|reads + live updates, row-level security| S[(Supabase Postgres)]
-    B -->|commands, Bearer token| G[Gateway<br/>FastAPI]
-    G -->|insert jobs| S
-    G -. signed wake call .-> W1[Worker: identity]
-    G -. signed wake call .-> W2[Worker: infra]
-    G -. signed wake call .-> W3[Worker: media]
-    W1 & W2 & W3 -->|claim job, write findings,<br/>re-run correlation| S
-    W1 & W2 & W3 --> P[Public sources]
+    B["Browser<br/>(Next.js on Vercel)"] -->|"HTTPS: reads, commands,<br/>Bearer session token"| S
+    S -. "SSE /events (live updates)" .-> B
+    subgraph S ["Server (FastAPI, one process)"]
+        direction TB
+        API["API + auth + uploads"]
+        Q["3 in-process queues:<br/>identity, infra, media"]
+    end
+    S -->|"SQL, LISTEN/NOTIFY"| D[("Postgres 16")]
+    Q --> P["Public sources"]
 ```
 
 | Part | Where | Role |
 |---|---|---|
-| `apps/web` | Vercel | Next.js 16 app. Reads straight from Supabase, so pages load even while the backend sleeps. |
-| `services/gateway` | Render (free) | Validates commands, checks ownership, rate-limits, enqueues jobs, wakes workers. |
-| `services/worker` | Render (free) x 3 | One codebase deployed once per queue: `identity`, `infra`, `media`. |
-| `packages/core` | shared library | Models, storage layer, module registry, correlation engine, scoring, name resolution. |
-| `supabase/migrations` | Supabase | Schema, job-queue function, row-level security. |
+| `apps/web` | Vercel | Next.js 16 app. Talks only to the server (`NEXT_PUBLIC_API_URL`). |
+| `services/gateway` | your server (Docker) | The whole backend: sign-in, reads, commands, live updates (SSE), photo uploads, and the three job queues running in-process. Runs the database migrations at startup. |
+| `packages/core` | shared library | Models, Postgres store, module registry, correlation engine, scoring, name resolution, SQL migrations. |
+| Postgres 16 | your server (Docker) | All state: cases, findings, jobs, sessions. |
 
-### Designed around the free tier
+### One server
 
-Render's free plan gives one shared pool of 750 instance-hours a month, 512 MB and 0.1 CPU per service, a 15-minute idle sleep, and no background workers. The design follows from that:
+Everything the backend does runs in one process next to one Postgres, so there is nothing to wake, sync or keep alive:
 
-- **Jobs live in Postgres, not in memory.** Workers claim them with `FOR UPDATE SKIP LOCKED`, heartbeat while running, and retry up to three times. A job whose worker went to sleep or crashed is requeued by the next claim.
-- **Services sleep and are woken on demand.** After enqueueing, the gateway sends an HMAC-signed `POST /wake` to the worker for that queue. There are no keep-alive pings: four services kept awake would use the month's hours in about eight days.
-- **Reads never touch Render.** The browser reads from Supabase under row-level security and gets new findings through Realtime, so a cold backend delays a scan by about a minute but never blocks a page.
-- **Every visitor is isolated.** Each Supabase session (anonymous for browsing and the demo, signed in to search) only reads its own cases. Searches are limited per account (one unfinished search at a time, 3 per 10 minutes), per network (5 per 10 minutes, 30 a day, by hashed IP) and globally per day, and refused with a 503 while a queue is backed up.
-- **Workers run a few jobs at once.** Each worker runs up to 3 jobs (most wait on the network), never two memory-heavy ones (WhatsMyName, user-scanner) together, and claims round-robin across searches so one visitor's 19 jobs cannot hold up everyone else.
+- **Jobs still live in Postgres, not in memory.** The queues claim them with `FOR UPDATE SKIP LOCKED`, heartbeat while running, and retry up to three times. A job whose process crashed or restarted is requeued by the next claim, so the server can be restarted at any time.
+- **Live updates come from Postgres.** Row changes fire `NOTIFY`; the server listens once and streams them to browsers over Server-Sent Events.
+- **Sign-in is the server's own.** Anonymous sessions for browsing and the demo, an emailed magic link to sign in and search. Without SMTP configured the link is written to the server log.
+- **Photos are files on disk** (`/data/media` in Docker), served through signed, expiring links.
+- **Every visitor is isolated.** A session only reads its own cases. Searches are limited per account (one unfinished search at a time, 3 per 10 minutes), per network (5 per 10 minutes, 30 a day, by hashed IP) and globally per day, and refused with a 503 while a queue is backed up.
+- **Each queue runs a few jobs at once.** Up to 3 jobs per queue (`WORKER_CONCURRENCY`; most wait on the network), never two memory-heavy ones (WhatsMyName, user-scanner) together in a queue, claimed round-robin across searches so one visitor's 19 jobs cannot hold up everyone else.
 
 ## How an investigation works
 
@@ -84,21 +85,21 @@ Modules that need a missing key report themselves unavailable and are skipped. `
 
 ## Run it locally
 
-Requirements: [uv](https://docs.astral.sh/uv/), Node 22, Docker (optional), a Supabase project.
+Requirements: [uv](https://docs.astral.sh/uv/) and Node 22. No Docker and no external database needed: the dev script starts an embedded Postgres.
 
 ```bash
-# 1. Database: run supabase/setup.sql in the Supabase SQL editor (existing database: run the migrations it does not have yet,
-#    e.g. supabase/migrations/0004_uploads.sql), then enable Anonymous and Email sign-ins under Authentication.
+# 1. Backend (embedded Postgres in ./data/pg, server on http://localhost:8000)
+uv sync
+cp .env.example .env            # optional: module keys, ADMIN_EMAILS, SMTP_*
+uv run python scripts/dev_server.py
 
-# 2. Backend
-cp .env.example .env            # fill in SUPABASE_URL, SUPABASE_SERVICE_KEY, INTERNAL_SECRET
-docker compose up --build       # gateway on :8000, workers on :8101-8103
-
-# 3. Web app
+# 2. Web app (second terminal)
 cd apps/web
-cp .env.example .env.local      # Supabase URL, anon key, NEXT_PUBLIC_API_URL=http://localhost:8000
+cp .env.example .env.local      # NEXT_PUBLIC_API_URL=http://localhost:8000
 npm install && npm run dev
 ```
+
+Data (database and uploaded photos) stays in `./data` between runs; delete the folder to start fresh. Without SMTP, the sign-in link appears in the server's terminal output; paste it into the browser.
 
 To look at the app with no backend at all:
 
@@ -111,32 +112,67 @@ Fixture mode needs no account. Add `?signin=required` to any URL to see the sign
 ## Tests
 
 ```bash
-uv sync && uv run pytest         # 630 backend tests, all offline (in-memory store, recorded responses)
+uv sync && uv run pytest         # backend tests, offline (recorded responses); the Postgres tests use an embedded Postgres
 uv run ruff check .
 cd apps/web && npm run lint && npm run typecheck && npm test
 ```
 
-CI runs all of this on every pull request.
+Set `TEST_DATABASE_URL` to run the Postgres tests against a database you provide (CI does). CI runs all of this on every pull request.
 
-## Deploy
+## Deploy on your own server
 
-- **Supabase:** run the migrations (before deploying code that needs them), enable Anonymous sign-ins (browsing and the demo) and Email sign-in (searching; Google optional).
-- **Render:** New, then Blueprint, and select this repo. [`render.yaml`](render.yaml) creates the gateway and three workers with a shared generated secret. Enter the Supabase URL and service key when asked.
-- **Vercel:** root directory `apps/web`, with `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `NEXT_PUBLIC_API_URL`.
-- **GitHub secrets** `SUPABASE_URL` and `SUPABASE_ANON_KEY` let the twice-weekly keepalive workflow stop the free Supabase project from pausing.
+These steps assume a Linux x86_64 VPS (for example a Contabo box at `77.216.240.154`) and a web app on Vercel. The compose file runs Postgres and the server; the server is published only on `127.0.0.1:8000`, so it never takes ports 80/443 from whatever already runs there.
+
+1. **Install Docker** with the compose plugin ([docs.docker.com/engine/install](https://docs.docker.com/engine/install/)).
+2. **Clone and configure:**
+   ```bash
+   git clone <this repo> sherlock && cd sherlock
+   cp .env.example .env
+   python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # use for INTERNAL_SECRET (and one for POSTGRES_PASSWORD)
+   ```
+   Fill in `.env`: `POSTGRES_PASSWORD`, `INTERNAL_SECRET`, `PUBLIC_BASE_URL` (the public https address of the API, e.g. `https://sherlock-api.77-216-240-154.sslip.io`), `FRONTEND_ORIGINS` (your Vercel URL), and `SMTP_*` if you want sign-in emails sent (Brevo and Resend have free SMTP tiers; without it the link is printed in `docker compose logs server`). Set `ADMIN_EMAILS` to your email for the operator panel.
+3. **Start it:**
+   ```bash
+   docker compose up -d --build
+   curl localhost:8000/health        # {"ok":true,...,"db":true,...}
+   ```
+4. **Put HTTPS in front of it**, either way:
+   - **A. You already have a reverse proxy** on 80/443 (on the Contabo box it is Caddy). Add a site block for the API host to its Caddyfile; [sslip.io](https://sslip.io) names need no DNS setup (`sherlock-api.77-216-240-154.sslip.io` resolves to the server):
+     ```
+     sherlock-api.77-216-240-154.sslip.io {
+         request_body {
+             max_size 10MB
+         }
+         reverse_proxy 127.0.0.1:8000 {
+             flush_interval -1
+         }
+     }
+     ```
+     Then `caddy reload` (or restart its container). `flush_interval -1` keeps the live-update stream (`/events`) unbuffered and `max_size` allows photo uploads. If that Caddy itself runs in Docker, `127.0.0.1` is the Caddy container, not the host: join the `server` container to Caddy's Docker network and use `reverse_proxy server:8000` (or use `host.docker.internal:8000` / the host's IP). With nginx instead: `proxy_buffering off; proxy_read_timeout 1h;` on `/events`, `client_max_body_size 10m`, and pass `X-Forwarded-For` / `X-Forwarded-Proto`.
+   - **B. Nothing is using 80/443:** set `API_DOMAIN` in `.env` to a name that points at the server and run `docker compose --profile caddy up -d`. The bundled [`Caddyfile`](Caddyfile) gets a certificate automatically and already handles streaming and upload size.
+5. **Vercel:** root directory `apps/web`, environment variable `NEXT_PUBLIC_API_URL=https://<your api host>`, then redeploy. On the server, `FRONTEND_ORIGINS` must contain the Vercel URL exactly (scheme and host, no trailing slash), or the browser's requests are blocked and sign-in links are refused.
+
+**Backups.** Two things hold data: the database and the uploaded photos.
+
+```bash
+docker compose exec -T postgres pg_dump -U sherlock sherlock | gzip > sherlock-$(date +%F).sql.gz
+docker run --rm -v sherlock_media:/data -v "$PWD":/backup alpine tar czf /backup/media-$(date +%F).tgz -C /data .
+```
+
+(The volume is named `<project>_media`; check with `docker volume ls`. Restore with `gunzip -c dump.sql.gz | docker compose exec -T postgres psql -U sherlock sherlock` and untar into the volume.)
+
+**Updating:** `git pull && docker compose up -d --build`. Database migrations run when the server starts. Logs: `docker compose logs -f server`.
 
 ## Photo uploads
 
-The start screen takes a photo for an image search (drop, paste or "Upload a photo"; JPEG, PNG, WebP or GIF up to 8 MB; sign-in required). It goes to the private Supabase Storage bucket `media` under `uploads/<user id>/<random id>.<ext>`, readable only by its uploader; the search runs on `storage://media/uploads/...`, which the gateway accepts only from that user. Workers read it with the service key; search engines get a signed link that expires after an hour. The photo is deleted with its investigation. Matches mean the same picture, never the same face.
-
-Run [`supabase/migrations/0004_uploads.sql`](supabase/migrations/0004_uploads.sql) once (it makes the bucket private, sets the limits and adds the per-user policies). Until it has run, uploads fail with "Photo upload is not set up on this server yet"; image search by link keeps working.
+The start screen takes a photo for an image search (drop, paste or "Upload a photo"; JPEG, PNG, WebP or GIF up to 8 MB; sign-in required). The browser posts it to the server, which stores it on disk (the `media` volume) under `uploads/<user id>/<random id>.<ext>`; the search runs on `storage://media/uploads/...`, which the server accepts only from that user. Search engines get a signed link that expires after an hour, and only the owner can request a link to view it. The photo is deleted with its investigation. Matches mean the same picture, never the same face.
 
 ## Where and when (photo location check)
 
 An image investigation gets a "Where and when" section that helps check where and when a photo could have been taken, the way verification researchers do, with free public sources only:
 
 - **Inputs:** the camera's own EXIF data (GPS rounded to about 1 km, capture time, camera), the claim you enter (a place you search for, type or pick on the map, and a date and time with its UTC offset; all optional, because the point is to check claims), and the Google Lens matches when reverse image search is set up.
-- **Context:** where the sun stood and which way and how long shadows of upright things should fall (computed locally with the NOAA solar equations, shown on a sun dial), the weather that hour (Open-Meteo, no key), a district / city level place name (OpenStreetMap Nominatim, no key, at most one request a second), links to open the spot on OpenStreetMap, Google Maps, Street View and Mapillary, and optionally public webcams nearby (Windy Webcams API, free key `WINDY_WEBCAMS_KEY`) and the nearest public street-level images (Mapillary, free client token `MAPILLARY_TOKEN`). Without a key those two report themselves unavailable; everything else still works. Set the keys on the gateway and the media worker.
+- **Context:** where the sun stood and which way and how long shadows of upright things should fall (computed locally with the NOAA solar equations, shown on a sun dial), the weather that hour (Open-Meteo, no key), a district / city level place name (OpenStreetMap Nominatim, no key, at most one request a second), links to open the spot on OpenStreetMap, Google Maps, Street View and Mapillary, and optionally public webcams nearby (Windy Webcams API, free key `WINDY_WEBCAMS_KEY`) and the nearest public street-level images (Mapillary, free client token `MAPILLARY_TOKEN`). Without a key those two report themselves unavailable; everything else still works. Set the keys in the server's `.env`.
 - **Checks:** plain-language checks, each with its own verdict (consistent, inconsistent, can't tell), the reason and what to look at in the photo, for example "Camera time is 12.2 hours from the claim" or "It was raining at the claimed time; check whether the photo shows wet ground". Change the claim at any time: only the location checks run again (`POST /cases/{id}/geo-check`).
 
 Limits, on purpose: there is no overall "authenticity score". EXIF data is easy to strip or fake and camera clocks are often wrong; weather records are hourly and for a grid cell, not a street; Google Lens titles are vague. These checks support a person's judgement, they do not prove anything. It is about places and conditions: no face recognition, nothing about who is in the picture, no street addresses (coordinates stay rounded to about 1 km).
@@ -149,24 +185,22 @@ Preview it with invented data at `/demo/admin` (works in every mode), or run the
 
 To use it for real:
 
-1. In the Supabase SQL editor run [`supabase/migrations/0002_admin.sql`](supabase/migrations/0002_admin.sql) (a new project can run `supabase/setup.sql`, which includes it).
-2. In Supabase, enable **Email** sign-in under Authentication, Sign In / Providers (keep email confirmation on: only a confirmed email counts).
-3. Set `ADMIN_EMAILS` on the gateway (Render: sherlock-gateway, Environment; locally `.env`) to your email, comma-separated for several.
-4. Sign in on the site with that email (magic link), then open the account menu: "Operator panel".
+1. Set `ADMIN_EMAILS` in the server's `.env` to your email (comma-separated for several) and restart the server.
+2. Sign in on the site with that email (magic link; only a verified email counts), then open the account menu: "Operator panel".
 
 | Variable | Where | Purpose |
 |---|---|---|
-| `ADMIN_EMAILS` | gateway | Comma-separated operator emails (confirmed sign-in). Empty: nobody can open `/admin`. |
-| `INTERNAL_SECRET` | gateway, workers | Also the key of the origin hash. |
-| `REQUIRE_SIGN_IN` | gateway | `true` (default): searching needs a signed-in account. `false` lets anonymous sessions search again (name search always needs an account). Mirror it in the web app with `NEXT_PUBLIC_REQUIRE_SIGN_IN`. |
-| `SEARCHES_PER_SESSION_PER_10M`, `SEARCHES_PER_ORIGIN_PER_10M`, `SEARCHES_PER_ORIGIN_PER_DAY` | gateway | Burst and per-network limits (3, 5, 30). The operator is exempt. |
-| `ACTIVE_SEARCHES_PER_SESSION`, `QUEUE_BACKLOG_MAX` | gateway | One unfinished search per session; refuse new searches while a queue holds more than 80 queued jobs (applies to the operator too). |
-| `WORKER_CONCURRENCY`, `ENRICH_CONCURRENCY` | workers | Jobs at once per worker (3, at most one heavy) and shared preview/avatar downloads (4). |
+| `ADMIN_EMAILS` | server | Comma-separated operator emails (confirmed sign-in). Empty: nobody can open `/admin`. |
+| `INTERNAL_SECRET` | server | Also the key of the origin hash. |
+| `REQUIRE_SIGN_IN` | server | `true` (default): searching needs a signed-in account. `false` lets anonymous sessions search again (name search always needs an account). Mirror it in the web app with `NEXT_PUBLIC_REQUIRE_SIGN_IN`. |
+| `SEARCHES_PER_SESSION_PER_10M`, `SEARCHES_PER_ORIGIN_PER_10M`, `SEARCHES_PER_ORIGIN_PER_DAY` | server | Burst and per-network limits (3, 5, 30). The operator is exempt. |
+| `ACTIVE_SEARCHES_PER_SESSION`, `QUEUE_BACKLOG_MAX` | server | One unfinished search per session; refuse new searches while a queue holds more than 80 queued jobs (applies to the operator too). |
+| `WORKER_CONCURRENCY`, `ENRICH_CONCURRENCY` | server | Jobs at once per queue (3, at most one heavy; three queues) and shared preview/avatar downloads (4). |
 
 ## Known limits
 
-- The first scan after an idle period waits about a minute for Render to wake the services.
-- One worker per queue on 0.1 CPU: when several people search at once, later searches wait. The scan panel then says "Waiting for other searches to finish · N ahead of you" with a rough estimate. Memory under 3 concurrent jobs is bounded by design (one heavy module at a time, shared download limit) but was not measured on a 512 MB instance.
+- One server on one machine: when many people search at once, later searches wait their turn. The scan panel then says "Waiting for other searches to finish · N ahead of you" with a rough estimate. Memory per queue is bounded by design (one heavy module at a time, shared download limit), but peak use on a small VPS was not measured; the compose file has a commented `mem_limit`.
+- Live updates are one open connection per browser tab, and the server keeps no state outside Postgres and the media volume, so a restart only interrupts running jobs (they are retried). There is no high availability: one machine, one Postgres, backups are yours (see Deploy).
 - Free sources rate-limit and occasionally block datacentre IPs; a blocked source shows as an error finding and the rest of the scan continues.
 - Instagram, Facebook, TikTok and LinkedIn cannot be checked reliably by opening the profile page anonymously: Instagram, Facebook and Threads show every logged-out visitor the same page whether the account exists or not, TikTok's profile page is the same shell for every name, and LinkedIn answers many anonymous requests with a bot block (HTTP 999). Sherlock never uses logged-in accounts, fake accounts, paid proxies or third-party "viewer" sites. It asks the user-scanner library's own checks for these platforms, and when those give no clear answer (blocked, rate limited, private-looking) the platform is listed under "Couldn't check automatically" with a link to open the profile yourself. Sherlock says so instead of guessing; such a site is never counted as found or not found.
 - The WhatsMyName dataset is no longer maintained (archived 2026-11-09) and its rules rot as sites change. `uv run python -m sherlock_core.data.rule_health` re-checks every rule against the site's own known accounts and a made-up name and writes `packages/core/sherlock_core/data/rule_health.json`; only rules marked `ok` run (369 of 690 on 2026-11-22, from a home connection; a datacentre run would disable more). Re-run it now and then and commit the file.
@@ -179,10 +213,11 @@ To use it for real:
 
 ```
 apps/web                 Next.js app
-services/gateway         API gateway
-services/worker          Queue worker
-packages/core            Shared library and its tests
-supabase/migrations      Database schema
+services/gateway         The server (API, auth, SSE, uploads, in-process queues)
+packages/core            Shared library, SQL migrations and their tests
+Dockerfile               Server image
+docker-compose.yml       Postgres + server (+ optional Caddy)
+scripts/dev_server.py    Local server with an embedded Postgres
 docs/CONTRACTS.md        Interfaces between the parts
 ```
 

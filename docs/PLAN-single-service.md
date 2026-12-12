@@ -1,5 +1,8 @@
 # Plan: Sherlock as one self-hosted service (no Supabase, no Render)
 
+**Status: implemented** (branch `single-service`). This file is kept as the design record; the current
+interfaces are in `docs/CONTRACTS.md` and the deploy steps in the README.
+
 Branch: `single-service`. Target: one Contabo VPS running `docker compose` with two containers
 (`server` + `postgres`, optional `caddy`), the web app stays on Vercel.
 

@@ -86,7 +86,7 @@ export function ArchitectureDiagram() {
           <title id="arch-title">Sherlock service architecture</title>
           <desc id="arch-desc">
             The web app talks to one Sherlock server for sign-in, reads, commands and live updates.
-            The server stores everything in Postgres and wakes its built-in workers. Workers claim
+            The server stores everything in Postgres and kicks its built-in queue workers. Workers claim
             jobs from the Postgres queue, run module plugins against public sources and save the
             findings back to Postgres, which the server streams to the browser.
           </desc>

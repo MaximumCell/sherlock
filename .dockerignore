@@ -10,8 +10,10 @@
 **/tests
 apps
 docs
-supabase
+scripts
+data
 node_modules
+**/node_modules
 out
 *.log
 .DS_Store
@@ -19,6 +21,6 @@ out
 .env
 .env.*
 !.env.example
-Dockerfile.*
+Dockerfile
 docker-compose.yml
-render.yaml
+Caddyfile

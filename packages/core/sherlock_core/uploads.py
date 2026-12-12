@@ -1,11 +1,9 @@
 """Photos a user uploaded for an image search.
 
-The browser uploads to the private Supabase Storage bucket `media` under
-`uploads/<auth uid>/<random uuid>.<ext>` and starts the search with the target value
-`storage://media/uploads/<uid>/<file>`. Storage policies (0004_uploads.sql) let a user write and
-read only their own folder; the gateway accepts the value only from that user; the media modules
-read the object with the service key through the store, and hand search engines a short-lived
-signed URL.
+The browser posts the file to `POST /uploads`; the server stores it under `MEDIA_DIR` as bucket
+`media`, path `uploads/<user id>/<random uuid>.<ext>`, and the search starts with the target value
+`storage://media/uploads/<uid>/<file>`. The server accepts the value only from that user; the media
+modules read the object through the store, and hand search engines a short-lived signed URL.
 
 Signed URLs never leave the finding that needs them: not in logs, not in `search_log`, not in
 job rows. Uploaded objects are deleted together with their case (`delete_case_uploads`).

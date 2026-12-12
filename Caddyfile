@@ -1,0 +1,15 @@
+# Optional TLS front for servers with no reverse proxy of their own:
+#   docker compose --profile caddy up -d
+# Set API_DOMAIN in .env to a name that points at this machine, e.g. sherlock-api.77-216-240-154.sslip.io
+{$API_DOMAIN} {
+	encode zstd gzip
+
+	request_body {
+		max_size 10MB
+	}
+
+	reverse_proxy server:8000 {
+		# Server-Sent Events (/events): send each chunk straight to the browser.
+		flush_interval -1
+	}
+}

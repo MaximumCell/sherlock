@@ -121,7 +121,7 @@ class Store:
         (at most 2000, oldest first). Only these columns: callers turn them into counts."""
         raise NotImplementedError
     def queued_queues(self) -> set[str]:
-        """Queues that currently have queued jobs (used to decide which workers to wake)."""
+        """Queues that currently have queued jobs (used to decide which queue drainers to kick)."""
         raise NotImplementedError
 
     # ---- misc

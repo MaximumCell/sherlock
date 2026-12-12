@@ -5,8 +5,8 @@ import { useSyncExternalStore } from "react";
 import { gatewayStatus } from "@/lib/data/gateway-status";
 
 /**
- * Non-blocking notice for slow commands. The scan service sleeps when idle and
- * can take up to a minute to wake; the command keeps retrying in the background.
+ * Non-blocking notice for slow commands. If the server is unreachable or restarting,
+ * the command keeps retrying in the background.
  */
 export function GatewayStatusPill() {
   const activity = useSyncExternalStore(

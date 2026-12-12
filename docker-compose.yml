@@ -1,57 +1,63 @@
-# Local development: the gateway and one worker per queue, as on Render.
-#   cp .env.example .env   (fill in SUPABASE_URL, SUPABASE_SERVICE_KEY, INTERNAL_SECRET)
-#   docker compose up --build
-# Gateway http://localhost:8000, workers on 8101 (identity), 8102 (infra), 8103 (media).
-
-x-worker: &worker
-  build:
-    context: .
-    dockerfile: Dockerfile.worker
-  image: sherlock-worker
-  env_file: .env
-  restart: unless-stopped
+# Sherlock on one machine: Postgres + the server (API, auth, live updates, uploads, job queues).
+#   cp .env.example .env     (fill in POSTGRES_PASSWORD, INTERNAL_SECRET, PUBLIC_BASE_URL, FRONTEND_ORIGINS)
+#   docker compose up -d --build
+# The server listens on 127.0.0.1:${SERVER_PORT:-8000} only: put your reverse proxy in front of it,
+# or start the bundled Caddy (ports 80/443) with:  docker compose --profile caddy up -d
 
 services:
-  gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile.gateway
-    image: sherlock-gateway
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sherlock
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: sherlock
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sherlock -d sherlock"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # not published on the host: only the server reaches it, over the compose network
+
+  server:
+    build: .
+    image: sherlock-server
+    restart: unless-stopped
     env_file: .env
     environment:
-      PORT: "8000"
-      # inside the compose network the workers are reached by service name
-      WORKER_URL_IDENTITY: http://worker-identity:8101
-      WORKER_URL_INFRA: http://worker-infra:8102
-      WORKER_URL_MEDIA: http://worker-media:8103
-    ports:
-      - "8000:8000"
+      DATABASE_URL: postgresql://sherlock:${POSTGRES_PASSWORD}@postgres:5432/sherlock
+      MEDIA_DIR: /data/media
     depends_on:
-      - worker-identity
-      - worker-infra
-      - worker-media
+      postgres:
+        condition: service_healthy
+    volumes:
+      - media:/data
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-8000}:8000"
+    # Heavy modules (WhatsMyName, user-scanner) use a few hundred MB; 2g leaves room on a small VPS.
+    # Uncomment to cap the container:
+    # mem_limit: 2g
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
     restart: unless-stopped
-
-  worker-identity:
-    <<: *worker
     environment:
-      WORKER_QUEUE: identity
-      PORT: "8101"
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in .env to use the caddy profile}
     ports:
-      - "8101:8101"
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - server
 
-  worker-infra:
-    <<: *worker
-    environment:
-      WORKER_QUEUE: infra
-      PORT: "8102"
-    ports:
-      - "8102:8102"
-
-  worker-media:
-    <<: *worker
-    environment:
-      WORKER_QUEUE: media
-      PORT: "8103"
-    ports:
-      - "8103:8103"
+volumes:
+  pgdata:
+  media:
+  caddy_data:
+  caddy_config:

@@ -18,7 +18,7 @@ const adminKeys = {
 
 /**
  * Whether this session is an operator. Only asked for signed-in sessions (an anonymous one
- * never is), so ordinary visitors never wake the gateway for it. `quiet` skips cold-start retries.
+ * never is), so ordinary visitors never call the gateway for it. `quiet` skips retries.
  */
 export function useAdminMe({ quiet = false }: { quiet?: boolean } = {}) {
   const { ds, mode } = useData();

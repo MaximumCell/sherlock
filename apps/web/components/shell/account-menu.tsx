@@ -30,7 +30,7 @@ export function AccountMenu() {
   const [advanced, setAdvanced] = useAdvanced();
   const user = session.data;
   const signedIn = Boolean(user && !user.anonymous);
-  // Only asked for signed-in sessions, without cold-start retries: guests never wake the gateway for it.
+  // Only asked for signed-in sessions, without retries: guests never call the gateway for it.
   const operator = useAdminMe({ quiet: true }).data;
   const pathname = usePathname();
   const adminHref = pathname?.startsWith("/demo") ? "/demo/admin" : "/admin";

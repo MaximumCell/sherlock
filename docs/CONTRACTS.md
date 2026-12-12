@@ -5,39 +5,42 @@ The interfaces every part of the system builds against. Change these only togeth
 ## Layout and ownership
 
 ```
-apps/web                     Next.js app (Vercel)
-services/gateway/gateway     FastAPI: commands, auth, rate limits, agent, report
-services/worker/worker       Queue worker, deployed once per queue (WORKER_QUEUE)
-packages/core/sherlock_core  Shared: config, models, store, modules, correlation
-supabase/migrations          Versioned SQL (0001_v2.sql is the v2 schema, 0002_admin.sql the operator panel, 0003_limits.sql search limits + fair claims, 0004_uploads.sql private photo uploads)
+apps/web                                   Next.js app (Vercel)
+services/gateway/gateway                   The server: FastAPI API, own auth, reads, SSE, uploads, in-process queue drainers
+packages/core/sherlock_core                Shared: config, models, stores, modules, correlation, jobs
+packages/core/sherlock_core/db/migrations  Versioned SQL (0001_init.sql), applied by the server at startup
+Dockerfile, docker-compose.yml, Caddyfile  One image; Postgres + server (+ optional Caddy)
 ```
 
-Python packages: `sherlock_core`, `gateway`, `worker` (uv workspace, Python 3.11).
-Run tests with `uv run pytest`. Tests are offline: use `MemoryStore` and `respx`, never a real database or network.
+Python packages: `sherlock_core`, `gateway` (uv workspace, Python 3.11). The `gateway` package is the whole server.
+Run tests with `uv run pytest`. Tests are offline except the Postgres store and realtime tests, which use
+`TEST_DATABASE_URL` or an embedded Postgres from `pgserver`; everything else uses `MemoryStore` and `respx`.
 
 ## Data flow
 
-1. Browser signs in to Supabase (anonymous session by default) and reads `cases`, `raw_findings`, `correlations`, `jobs`, `entities` **directly from Supabase** under row-level security, with Realtime subscriptions.
-2. Browser sends **commands** to the gateway with `Authorization: Bearer <supabase access token>`.
-3. Gateway validates, rate-limits, inserts `jobs` rows, then pokes the worker for each affected queue (`POST {WORKER_URL_<QUEUE>}/wake`).
-4. Worker claims jobs (`store.claim_job`), runs the module, upserts findings, then runs correlation for the case and syncs it.
-5. Browser sees new rows through Realtime.
+1. The browser gets a session from the server (`POST /auth/anonymous`, upgraded to an account by an emailed magic link) and keeps the opaque token in `localStorage`.
+2. Every request, read or command, goes to the server with `Authorization: Bearer <session token>`. The browser never talks to the database.
+3. A command validates, rate-limits, inserts `jobs` rows and kicks the in-process queue drainers directly.
+4. A drainer (one per queue: `identity`, `infra`, `media`) claims jobs (`store.claim_job`), runs the module, upserts findings, then runs correlation for the case and syncs it.
+5. Row changes fire Postgres `NOTIFY` triggers; one `LISTEN` connection in the server feeds an in-process broker; the browser gets them on `GET /events` (Server-Sent Events) and refetches or patches its caches.
 
 ## Storage: `sherlock_core.store`
 
-`get_store()` returns the process-wide `Store`. `SupabaseStore` for real use, `MemoryStore` for tests (`set_store(MemoryStore())`). The method docstrings on `Store` are the contract. Do not call Supabase from anywhere else in Python.
+`get_store()` returns the process-wide `Store`: `PostgresStore(DATABASE_URL)` for real use (psycopg 3 pool), `MemoryStore` for unit tests (`set_store(MemoryStore())`). Rows are plain dicts with the DB column names (uuid as str, timestamptz as ISO 8601 str, jsonb as dict/list). The method docstrings on `Store` are the contract. Nothing else in Python talks to the database.
 
-Object storage (uploaded photos, service key): `download_object(bucket, path, max_bytes=)` (LookupError when missing, ValueError when larger), `create_signed_url(bucket, path, expires_s)`, `delete_objects(bucket, paths)`. `MemoryStore` keeps bytes in `objects` (`put_object` for tests).
+Schema: `packages/core/sherlock_core/db/migrations/NNNN_*.sql`, applied in order at server start by `sherlock_core.db.migrate` (table `schema_migrations`, one transaction per file, `pg_advisory_lock` so two processes cannot race; also `python -m sherlock_core.db.migrate`). Plain Postgres 14+: no RLS, no vendor schemas. Besides the case tables it holds `users`, `auth_sessions` (only the sha256 of the token is stored) and `login_tokens`, plus the `notify_change()` trigger on `cases`, `raw_findings`, `correlations`, `jobs`, `entities` (payload `{table, type, id, case_id}`, never the row).
+
+Object storage (uploaded photos): `LocalObjectStorage` on disk under `MEDIA_DIR` (`/data/media` in Docker), reached through the store: `put_object(bucket, path, data, content_type)`, `download_object(bucket, path, max_bytes=)` (LookupError when missing, ValueError when larger), `create_signed_url(bucket, path, expires_s)`, `delete_objects(bucket, paths)`. Paths are validated (no `..`, no absolute paths). Signed URL: `{PUBLIC_BASE_URL}/media/{bucket}/{path}?exp=<unix>&sig=<hex hmac-sha256(INTERNAL_SECRET, "{bucket}/{path}:{exp}")>`. `MemoryStore` keeps bytes in `objects` (`put_object` for tests).
 
 ## Uploaded photos (`sherlock_core.uploads`)
 
-- Bucket `media` is private (0004_uploads.sql: 8 MB, image/jpeg, image/png, image/webp, image/gif). Storage policies let a signed-in user insert, select and delete only under `uploads/<auth.uid()>/`.
-- The browser uploads with the Supabase client to `uploads/<uid>/<random uuid>.<ext>` (never the original file name) and searches `{"type": "image", "value": "storage://media/uploads/<uid>/<uuid>.<ext>"}`.
-- `normalize_target("image", ...)` accepts exactly that shape (anything else, traversal and other buckets included, is 400). The gateway accepts it only when `<uid>` is the caller's user id: otherwise 403 `This uploaded photo belongs to another account.` (outcome `forbidden`). http(s) URLs are unchanged.
+- Bucket `media`, private: files are only reachable through signed URLs.
+- The browser posts the file to `POST /uploads` (multipart field `file`, max 8 MB, JPEG/PNG/WebP/GIF checked by magic bytes, original file name never used). The server stores it at `uploads/<user id>/<random uuid>.<ext>` and answers `{value: "storage://media/uploads/<uid>/<uuid>.<ext>"}`; the search then uses `{"type": "image", "value": <that value>}`.
+- `normalize_target("image", ...)` accepts exactly that shape (anything else, traversal and other buckets included, is 400). The server accepts it only when `<uid>` is the caller's user id: otherwise 403 `This uploaded photo belongs to another account.` (outcome `forbidden`). http(s) URLs are unchanged.
 - The path stays on the case (`identifiers`, job `target_value`, entities). The default case title is "Uploaded photo". `search_log.target_value` is `"uploaded photo"`, never the path; operator target counts and the shared-target flag leave it out.
 - `image_meta` reads the object through the store (same 8 MB cap); with GPS it adds `extra.note = "This photo contains location data"` (coordinates stay rounded to 2 decimals; the web shows them only that coarse, on the "Where and when" map). `reverse_image_links` and `reverse_image` sign a one-hour URL; it only lives inside the links finding (`extra.note` says the links stop working after an hour, `expires_s: 3600`) and the SerpApi request, never in logs, job rows or error reasons.
 - Deleting a case (`DELETE /cases/{id}` or `DELETE /admin/cases/{id}`) deletes its owner's uploaded objects first (`delete_case_uploads`); a storage failure is logged and the case is still deleted.
-- Web: `DataSource.uploadPhoto(file, ext)` and `photoUrl(value)` (signed URL for the owner; fixtures use an object URL). A Storage permission error before 0004 has run reads "Photo upload is not set up on this server yet".
+- Web: `DataSource.uploadPhoto(file, ext)` and `photoUrl(value)` (`GET /uploads/url`, signed for one hour, owner only; fixtures use an object URL).
 
 ## Photo location check ("Where and when")
 
@@ -77,9 +80,9 @@ Conventions inside `extra_metadata.extra` (use these names when the source has t
 | `created_at` | account creation time, ISO 8601 |
 | `followers`, `following` | integers |
 | `headline`, `employer`, `education` | professional headline / employer / school as published (person modules, `linkedin_search`) |
-| `preview` | where the profile fields came from when not from the platform's API: `{source: "page-meta", fetched_at, title, site_name, url}` (public profile page meta, `modules/preview.py`, added by the worker after identity scans) or `{source: "search-snippet", provider, query, fetched_at, title}` (`linkedin_search`). Absent for API data |
+| `preview` | where the profile fields came from when not from the platform's API: `{source: "page-meta", fetched_at, title, site_name, url}` (public profile page meta, `modules/preview.py`, added by the drainer after identity scans) or `{source: "search-snippet", provider, query, fetched_at, title}` (`linkedin_search`). Absent for API data |
 
-The worker's preview step only fills `avatar_url`, `fullname`, `bio`, `location` and `links` when the module left them empty (links are merged), and always sets `preview` with them.
+The preview step only fills `avatar_url`, `fullname`, `bio`, `location` and `links` when the module left them empty (links are merged), and always sets `preview` with them.
 
 Legacy rows keep their old shapes (documented in `packages/core/sherlock_core/correlation/facts.py`, the only code allowed to know them). Breach rows: `platform = "breach"`, top-level meta `breach_name`, `breach_date`, `data_classes`; pass `discriminator=<breach name>` so each breach is its own row.
 
@@ -93,7 +96,7 @@ Existence checks have three outcomes: `found`, `not_found` and `unknown`. An unk
 
 - Unknown rows are never correlation, scoring or account input (those use `found` only) and never "misses". `summarize` returns `unknown` (a subset of `error`) and `by_source[...].unknown`; coverage summary rows carry `unknown` next to `found` / `not_found`.
 - Web: "What we found" lists them under "Couldn't check automatically" (one entry per platform, left out when any source found that platform; reason in plain words; "Open profile" to `extra_metadata.url`). The scan panel says "Found on N sites · M couldn't be checked" and the summary sentence adds "M sites couldn't be checked automatically."
-- Who emits them: `user_scanner` (library Error / per-check timeout, username searches), `whatsmyname` (`login_wall` rows for walled platforms when no working check runs), and the worker's preview step (`ambiguous`, below).
+- Who emits them: `user_scanner` (library Error / per-check timeout, username searches), `whatsmyname` (`login_wall` rows for walled platforms when no working check runs), and the preview step (`ambiguous`, below).
 
 **Walled platforms** (`sherlock_core.walled.WALLED`): platforms whose logged-out profile page is identical for an existing and a made-up account (Instagram, Facebook, Threads; verified 2026-11-22, method in the module docstring; LinkedIn, Snapchat and TikTok's oEmbed tell them apart and are not walled). WhatsMyName never judges them. The user-scanner checks cover them (and ~70 other platforms: `user_scanner.covered_platforms()`); WhatsMyName skips every platform `user_scanner.covers()` reports, so one platform never gets two verdicts. Without user-scanner, a username search emits one `login_wall` row per walled platform with the exact profile URL.
 
@@ -101,7 +104,7 @@ Existence checks have three outcomes: `found`, `not_found` and `unknown`. An unk
 
 **Rule health** (`sherlock_core/data/rule_health.json`, written by `uv run python -m sherlock_core.data.rule_health`): `{meta: {checked_at, connection, counts, total, method}, sites: {<site name>: {status, checked_at, detail}}}`, status `ok | false_negative | false_positive | indistinguishable | error`, from each site's own `known` accounts and one made-up name with the module's own request and matching (`whatsmyname.check_site`). `whatsmyname` loads it once (`load_health`, tolerates a missing file: then every rule runs), runs a site when its entry is missing or `ok`, and skips the rest silently. WhatsMyName summary meta: `checked, found, not_found, inconclusive, errors, unknown, disabled` (rules skipped by health), `covered` (left to user-scanner / walled), `walled` (login_wall rows emitted). `whatsmyname.health_counts()` gives the per-class totals.
 
-**Confirmation of sweep hits** (`modules/preview.py`): when the worker's preview step fetches the page of a `found` row from `whatsmyname` or `user_scanner` and the page is a login wall, a generic landing page or a redirect away from the profile (`AMBIGUOUS_REASONS`), the row is returned with `status = "error"`, `reason = "ambiguous"`, `was = "found"` (same `finding_key`, so it replaces the found row). No extra request; walled platforms are exempt.
+**Confirmation of sweep hits** (`modules/preview.py`): when the preview step fetches the page of a `found` row from `whatsmyname` or `user_scanner` and the page is a login wall, a generic landing page or a redirect away from the profile (`AMBIGUOUS_REASONS`), the row is returned with `status = "error"`, `reason = "ambiguous"`, `was = "found"` (same `finding_key`, so it replaces the found row). No extra request; walled platforms are exempt.
 
 ## Module (`sherlock_core.modules`)
 
@@ -159,21 +162,21 @@ queued -> running -> succeeded
                   -> queued (retry, attempts < max_attempts) -> ... -> failed
 ```
 
-A worker must heartbeat at least every 30 s while a job runs. A job with no heartbeat for `JOB_STALE_SECONDS` is requeued by the next `claim_job` call.
+A drainer must heartbeat at least every 30 s while a job runs. A job with no heartbeat for `JOB_STALE_SECONDS` is requeued by the next `claim_job` call.
 
-Claiming (`store.claim_job(queue, worker, exclude_modules=())`, SQL `claim_job(p_queue, p_worker, p_stale_seconds, p_exclude_modules text[] default '{}')`): only queued jobs whose `run_after` has passed and whose module is not excluded; the oldest job of the case with the FEWEST running jobs in that queue first, then the oldest (round-robin between searches). Before 0003_limits.sql has run, `SupabaseStore` falls back to the 3-argument function and hands an excluded job straight back (fairness then needs the migration).
+Claiming (`store.claim_job(queue, worker, exclude_modules=())`, SQL `claim_job(p_queue, p_worker, p_stale_seconds, p_exclude_modules text[] default '{}')`): only queued jobs whose `run_after` has passed and whose module is not excluded; the oldest job of the case with the FEWEST running jobs in that queue first, then the oldest (round-robin between searches).
 
-Modules with `heavy = True` (`whatsmyname`, `user_scanner`: hundreds of MB) never run two at a time in one worker.
+Modules with `heavy = True` (`whatsmyname`, `user_scanner`: hundreds of MB) never run two at a time in one queue drainer.
 Job `result`: `{"findings": <count>, "found": <count with status found>}`.
 
-## Gateway HTTP API
+## Server HTTP API
 
 All routes return JSON matching `sherlock_core.models`. Errors: `{"detail": "<message>"}`.
-Auth: `Authorization: Bearer <Supabase access token>`; the gateway resolves it to `owner_id` and whether the session is anonymous. Every case route checks ownership (demo cases are read-only).
+Auth: `Authorization: Bearer <session token>` (opaque, 32 random bytes; only its sha256 is stored); the server resolves it to the `Principal` `{user_id, is_anonymous, email, email_verified}`. Every case route checks ownership (demo cases are read-only).
 
 | Method and path | Body | Returns |
 |---|---|---|
-| `GET /health` | | `{ok, service}` |
+| `GET /health` | | `{ok, service: "sherlock", db: bool, queues: {identity: busy, ...}}` |
 | `GET /modules` | | `ModuleInfo[]` |
 | `GET /platforms` | | `{key, label, domain, category, aliases[], hosts[]}[]` (public, `Cache-Control: public, max-age=86400`; see `sherlock_core.platforms`) |
 | `POST /cases` | `{title?, tags?, identifiers: Identifier[], scan?: bool}` | `{case: Case, jobs: Job[]}` |
@@ -186,7 +189,7 @@ Auth: `Authorization: Bearer <Supabase access token>`; the gateway resolves it t
 | `POST /cases/{id}/batches/{batch_id}/cancel` | | `{batch_id, cancelled, jobs: Job[]}`; stops one search (404 when the case has no such batch) |
 | `GET /queue/status?case_id=` | | `{case_id, queued, running, waiting, ahead, jobs_ahead, estimated_wait_s}`: counts only, never other people's data. `ahead` = other unfinished searches in the same queue that started earlier; `waiting` = queued, nothing of its own running, and `ahead > 0`; `estimated_wait_s` is rough (null when not waiting). Readable for the case's owner (and demo cases) |
 | `POST /cases/{id}/geo-check` | `{claim: PhotoClaim \| null, value?: image target of the case}` | `{batch_id, jobs}` (202): sets or clears the claim and re-runs the available geo modules only (see "Photo location check") |
-| `POST /cases/{id}/wake` | | 202; re-pokes workers that have queued jobs for this case |
+| `POST /cases/{id}/wake` | | 202; kicks the in-process drainers of the queues that have queued jobs for this case |
 | `POST /cases/{id}/correlate` | | `{correlations: number}` |
 | `GET /cases/{id}/exposure` | | `{score, band, factors[], computed_from, method}` (see `sherlock_core.scoring`) |
 | `POST /cases/{id}/findings/{fid}/curate` | `{curated: bool}` | `Finding` |
@@ -212,15 +215,49 @@ Rules:
   9. backlog: a queue the search needs holds more than `QUEUE_BACKLOG_MAX` (80) queued jobs: 503 `busy` `Sherlock is busy right now. Try again in a few minutes.`
   Every timed refusal sends `Retry-After` (seconds: end of the fixed window, 180 for `busy`) and says the wait in words. Counters are only read until every check passed, then counted (`hit_rate_limit`), so a refused search costs nothing. A search request with several targets counts each. The operator (ADMIN_EMAILS principal) is exempt from 5, 6, 7 and the per-user daily limits, not from the global cap or the backlog guard.
 - `POST /cases` and manual links return 201. A case owned by someone else is 403; a missing case is 404. Validation errors are 422 with a string `detail`.
-- Reads (lists of cases, findings, correlations, jobs, entities, audit) are **not** on the gateway; the web app reads them from Supabase.
 - A blocked session gets 403 `This session has been blocked from running searches.` and a paused app 503 `Searches are paused by the operator. Try again later.` on `POST /cases` (with `scan`) and `POST /cases/{id}/scan`, before anything is planned, counted or queued (blocked is checked first). Reads and other commands keep working. The web client shows a 503 that carries a JSON `detail` at once instead of retrying it as a cold start.
-- Every search attempt (those two routes and the agent's scan tools) writes ONE `search_log` row per target with its outcome: `accepted`, `rate_limited` (429, daily limits), `burst_limited` (429, 10-minute limits), `active_search` (429), `busy` (503), `sign_in_required` (401), `blocked`, `paused`, `forbidden` (anonymous name search), `invalid` (400). The last four new outcomes need 0003_limits.sql; until it has run they are stored as `rate_limited` (`sign_in_required` as `forbidden`) with the specific `detail`. Ownership errors (403/404 on someone else's or a missing case) and body validation (422) are not search attempts. Logging never changes the answer: a failed log write is only reported in the server log.
+- Every search attempt (those two routes and the agent's scan tools) writes ONE `search_log` row per target with its outcome: `accepted`, `rate_limited` (429, daily limits), `burst_limited` (429, 10-minute limits), `active_search` (429), `busy` (503), `sign_in_required` (401), `blocked`, `paused`, `forbidden` (anonymous name search), `invalid` (400). Ownership errors (403/404 on someone else's or a missing case) and body validation (422) are not search attempts. Logging never changes the answer: a failed log write is only reported in the server log.
+
+### Auth
+
+| Method and path | Body | Returns |
+|---|---|---|
+| `POST /auth/anonymous` | | 201 `{token, user}`: new anonymous user and session (rate-limited per origin) |
+| `GET /auth/me` | | `{id, anonymous, email}`; 401 when the token is missing, invalid or expired |
+| `POST /auth/email` | `{email, redirect_to}` (Bearer optional) | 202 `{sent: true}`. `redirect_to` must start with an allowed origin (`FRONTEND_ORIGINS` + localhost:3000), else 400. Emails a link `redirect_to?login_token=<token>` (SMTP_*); without `SMTP_HOST` the link is logged at WARNING. Limited per email (5 / hour) and per origin |
+| `POST /auth/verify` | `{login_token}` (Bearer optional) | 200 `{token, user}`. Single use, valid `LOGIN_TOKEN_MINUTES`. An anonymous caller is upgraded in place (its cases stay); if the email already has an account, the caller's cases move to it. Invalid, used or expired: 400 `This sign-in link has expired or was already used.` |
+| `POST /auth/logout` | | 204, deletes the session |
+
+Sessions last `SESSION_DAYS_ANON` (365) / `SESSION_DAYS_USER` (90) days.
+
+### Reads (Bearer required; a case the caller cannot read, i.e. neither theirs nor a demo case, is 404 `case not found`)
+
+| Method and path | Returns |
+|---|---|
+| `GET /cases` | `[{case, jobs: [{status, progress, batch_id}], pending_reviews, found_count}]`, newest first, max 200, only the caller's cases |
+| `GET /cases/{id}` | case row |
+| `GET /cases/{id}/findings`, `/correlations`, `/jobs`, `/entities` | arrays of rows (findings by `collected_at desc`, correlations by `priority desc`, jobs by `created_at desc`, entities by `first_seen desc`) |
+| `GET /audit?case_id=` | audit rows (max 500, newest first) of cases the caller can read |
+
+Rows are the raw table rows with DB column names (`apps/web/lib/data/mappers.ts` maps them).
+
+### Live updates
+
+`GET /events?case_id=<id>` or `GET /events?scope=list`, Bearer header (the web uses `fetch` with a stream reader, not `EventSource`, so the token never goes into a URL). `text/event-stream`; each event is `data: {"table","type","id","row"}` with `type` INSERT | UPDATE | DELETE and `row` the current row (null for DELETE or in list scope). `case_id`: only that case's events, 404 when the caller cannot read it. `scope=list`: events on `cases`, `jobs`, `correlations` of the caller's cases (the web only refetches). A `: ping` comment every 25 s. One `LISTEN sherlock_changes` connection per process (reconnects with backoff) feeds an in-process broker; each subscriber has a bounded queue (oldest dropped on overflow). Behind a reverse proxy, response buffering must be off for this route.
+
+### Uploads and media
+
+| Method and path | Returns |
+|---|---|
+| `POST /uploads` (multipart `file`, Bearer; anonymous 403 when `REQUIRE_SIGN_IN`) | 201 `{value: "storage://media/uploads/<uid>/<uuid>.<ext>"}`; 413 over 8 MB, 415 not JPEG/PNG/WebP/GIF |
+| `GET /uploads/url?value=<storage://...>` (Bearer, owner only, else 404) | `{url}` signed for one hour |
+| `GET /media/{bucket}/{path}?exp=&sig=` (public) | the file with its content type; 403 for a bad or expired signature, 404 when missing; `Cache-Control: private, max-age=3600` |
 
 ## Operator panel
 
 Who and what: the owner of a deployment sees what visitors search and where from, to spot misuse and stop it.
 
-Tables (`0002_admin.sql`; RLS enabled with **no policies**, so only the service key can read or write them; never read them from the browser):
+Tables (`0001_init.sql`; only the server's admin routes read or write them):
 
 | Table | Columns |
 |---|---|
@@ -235,7 +272,7 @@ Privacy rules (not negotiable):
 - `search_log` rows are deleted after 90 days (`purge_old_search_log`, called by the gateway at most once a day). The responsible-use page and the first-search dialog say so.
 - Lists in the panel show cases as metadata only (title, targets, counts). The full contents of a case (findings included) are shown only in the read-only case view below, one case at a time, and every opening is recorded on that case's own audit log, which its owner sees in the case history. Visitors are told this in the first-search acknowledgement, "How it works" and the responsible-use page.
 
-Every authenticated gateway request touches the caller's `visitor_sessions` row (at most once a minute per session, in-process throttle). `Principal` carries `email` and `email_verified` from the verified Supabase user.
+Every authenticated request touches the caller's `visitor_sessions` row (at most once a minute per session, in-process throttle). `Principal` carries `email` and `email_verified` from the signed-in user.
 
 Admin API. Guard: a non-anonymous principal whose **verified** email is in `ADMIN_EMAILS` (comma-separated, case-insensitive; empty means nobody). Everyone else, with or without a token, gets `404 {"detail": "Not Found"}` for every method and path under `/admin` (no 401/403/405), and the routes are not in the OpenAPI schema. Lists take `limit` and `cursor` and return `{items, next_cursor}`. Every action writes `audit_log` (`case_id` null, `actor = "operator"`, `action = operator_*`, `detail.admin = <email>`).
 
@@ -256,18 +293,15 @@ Misuse flags (`gateway.insights.session_flags`, pure; thresholds are named const
 
 Web: `/admin` (not in the public navigation; the account menu shows it when `GET /admin/me` succeeds, asked only for signed-in sessions). Fixture mode and `/demo/admin` run the same components on invented data (`apps/web/lib/admin/demo-source.ts`). `/admin/cases/[id]` (and `/demo/admin/cases/[id]`) is the read-only case view: the investigation page in read-only mode under the banner "Viewing as operator · read-only · this view is logged", on a data source that refuses every write (`apps/web/lib/data/read-only-source.ts`).
 
-## Worker HTTP API
+## In-process queue drainers
 
-| Method and path | Purpose |
-|---|---|
-| `GET /health` | `{ok, queue, busy}` |
-| `POST /wake` | Header `X-Sherlock-Signature: <hex hmac-sha256(INTERNAL_SECRET, body)>`, body `{"ts": <unix seconds>}` (reject if older than 5 min). Starts the drain loop if idle, returns 202 immediately. |
+There are no separate workers and no wake calls. `gateway.runner.Runner` starts one `Drainer` per queue in `QUEUES` (with `QUEUE_PREFIX`) in the FastAPI lifespan; each drains once at startup, is kicked directly after jobs are enqueued (`gateway.wake`, also `POST /cases/{id}/wake`) and every 30 s (picks up retries and stale jobs), and stops gracefully on shutdown (running jobs are handed back to the queue).
 
-The drain loop is a small pool: up to `WORKER_CONCURRENCY` (3) jobs at once, at most one heavy module (claims pass the heavy module names as `exclude_modules` while one runs). It claims while slots are free, keeps lingering for retries in backoff, and stops when the queue is empty and nothing runs. Each job keeps its own heartbeat, cancellation and timeout; a crashing job never stops the pool; on shutdown every running job is handed back. Profile-preview and avatar downloads share one limiter per worker (`ENRICH_CONCURRENCY`, 4).
+A drainer is a small pool: up to `WORKER_CONCURRENCY` (3, **per queue**) jobs at once, at most one heavy module (claims pass the heavy module names as `exclude_modules` while one runs). It claims while slots are free, keeps lingering for retries in backoff, and stops when the queue is empty and nothing runs. Each job keeps its own heartbeat, cancellation and timeout; a crashing job never stops the pool. Profile-preview and avatar downloads share one limiter per process (`ENRICH_CONCURRENCY`, 4).
 
 ## Environment
 
-See `packages/core/sherlock_core/config.py` (`ADMIN_EMAILS` turns on the operator panel; search limits, `REQUIRE_SIGN_IN`, `WORKER_CONCURRENCY`; `WINDY_WEBCAMS_KEY` and `MAPILLARY_TOKEN` for the optional photo-location modules, set on the gateway and the media worker; `GEO_CHECKS_PER_CASE_PER_10M`, `GEO_CHECKS_PER_SESSION_PER_DAY`). Web app: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_REQUIRE_SIGN_IN` (default true; only decides whether the app asks for sign-in before calling the gateway, which decides), `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` (fixture mode; also `?signin=required`).
+See `packages/core/sherlock_core/config.py` and `.env.example`. Required: `DATABASE_URL` (compose builds it from `POSTGRES_PASSWORD`), `INTERNAL_SECRET`, `PUBLIC_BASE_URL`, `FRONTEND_ORIGINS`. Also: `MEDIA_DIR`; `SMTP_*` (sign-in email; link logged without it); `ADMIN_EMAILS` turns on the operator panel; search limits, `REQUIRE_SIGN_IN`, `WORKER_CONCURRENCY` (per queue); `WINDY_WEBCAMS_KEY` and `MAPILLARY_TOKEN` for the optional photo-location modules; `GEO_CHECKS_PER_CASE_PER_10M`, `GEO_CHECKS_PER_SESSION_PER_DAY`. Web app: `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_REQUIRE_SIGN_IN` (default true; only decides whether the app asks for sign-in before calling the server, which decides), `NEXT_PUBLIC_FIXTURES`, `NEXT_PUBLIC_FIXTURE_REQUIRE_SIGN_IN` (fixture mode; also `?signin=required`).
 
 ## Boundaries (not negotiable)
 

@@ -81,10 +81,10 @@ GEO_CHECKS_PER_SESSION_PER_DAY = int(env("GEO_CHECKS_PER_SESSION_PER_DAY", "40")
 # Rough seconds per job, used only for the "estimated wait" shown to a waiting visitor.
 QUEUE_AVG_JOB_SECONDS = int(env("QUEUE_AVG_JOB_SECONDS", "15"))
 JOB_STALE_SECONDS = int(env("JOB_STALE_SECONDS", "120"))
-# Jobs one worker runs at once (most jobs wait on the network). At most one HEAVY module
+# Jobs run at once per queue drainer (the server runs one per queue) (most jobs wait on the network). At most one HEAVY module
 # (Module.heavy, e.g. whatsmyname at ~400 MB) runs at a time; light jobs fill the other slots.
 WORKER_CONCURRENCY = max(1, int(env("WORKER_CONCURRENCY", "3")))
 # Profile-preview and avatar downloads in flight at once, shared by every job of a worker.
 ENRICH_CONCURRENCY = max(1, int(env("ENRICH_CONCURRENCY", "4")))
-# Concurrency cap for fan-out modules; sized for a 512 MB / 0.1 CPU Render free instance.
+# Concurrency cap for fan-out modules (requests in flight inside one module).
 MAX_CONCURRENCY = int(env("MAX_CONCURRENCY", "20"))

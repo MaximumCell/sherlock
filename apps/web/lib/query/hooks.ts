@@ -231,7 +231,7 @@ export function hasStuckJobs(jobs: readonly Job[], now: number): boolean {
 
 /**
  * While a case has jobs stuck in `queued` for more than 10 s, poke the gateway
- * (`POST /cases/{id}/wake`) at most every 20 s so a sleeping worker gets woken.
+ * (`POST /cases/{id}/wake`) at most every 20 s so the server's in-process queue drainers re-check the queue.
  */
 export function useWakeStuckJobs(caseId: string, jobs: readonly Job[] | undefined) {
   const { ds } = useData();

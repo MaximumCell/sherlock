@@ -4,6 +4,7 @@ import {
   BookOpen,
   Blocks,
   FolderSearch,
+  Webcam,
   PlayCircle,
   ScrollText,
   ShieldCheck,
@@ -22,7 +23,7 @@ export interface NavItem {
   match: (pathname: string) => boolean;
 }
 
-/** The three top-level places. Everything else is reached from a menu or the palette. */
+/** The top-level places. Everything else is reached from a menu or the palette. */
 export const NAV_ITEMS: NavItem[] = [
   {
     href: "/",
@@ -30,6 +31,7 @@ export const NAV_ITEMS: NavItem[] = [
     icon: FolderSearch,
     match: (p) => p === "/" || p.startsWith("/case/") || p.startsWith("/demo"),
   },
+  { href: "/cameras", label: "Cameras", icon: Webcam, match: (p) => p.startsWith("/cameras") },
   { href: "/modules", label: "Data sources", icon: Blocks, match: (p) => p.startsWith("/modules") },
   { href: "/about", label: "How it works", icon: BookOpen, match: (p) => p.startsWith("/about") },
 ];

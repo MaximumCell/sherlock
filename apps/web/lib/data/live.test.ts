@@ -263,3 +263,40 @@ describe("toChangeEvent", () => {
     expect(toChangeEvent(JSON.stringify({ table: "audit_log", type: "INSERT", id: "x", row: {} }))).toBeNull();
   });
 });
+
+describe("live cameras", () => {
+  it("asks /geo/nearby with the session token and maps the answer", async () => {
+    const storage = memoryStorage({ [SESSION_STORAGE_KEY]: "tok" });
+    const { fn, log } = mockFetch({
+      "GET /auth/me": () => json(200, { id: UID, anonymous: false, email: "a@b.co" }),
+      "GET /geo/nearby": () =>
+        json(200, {
+          place: { label: "Paris, France", lat: 48.86, lon: 2.35 },
+          webcams: [{ id: "1", title: "Seine", distance_km: 0.5 }],
+          webcams_status: "ok",
+          street_images: [],
+          street_status: "unavailable",
+          links: {},
+          attribution: ["Webcams provided by windy.com"],
+        }),
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
+    const r = await ds.nearby({ q: "Paris", radiusKm: 30 });
+    expect(r.place.label).toBe("Paris, France");
+    expect(r.webcams[0]?.title).toBe("Seine");
+    expect(r.streetStatus).toBe("unavailable");
+    const call = log.find((l) => l.path.startsWith("/geo/nearby"));
+    expect(call?.path).toBe("/geo/nearby?q=Paris&radius_km=30");
+    expect(call?.auth).toBe("Bearer tok");
+  });
+
+  it("surfaces the server's plain message for an unknown place", async () => {
+    const storage = memoryStorage({ [SESSION_STORAGE_KEY]: "tok" });
+    const { fn } = mockFetch({
+      "GET /auth/me": () => json(200, { id: UID, anonymous: false, email: "a@b.co" }),
+      "GET /geo/nearby": () => json(404, { detail: "We could not find that place." }),
+    });
+    const ds = createLiveDataSource(env, { fetchImpl: fn, storage });
+    await expect(ds.nearby({ q: "zzz" })).rejects.toThrow("We could not find that place.");
+  });
+});

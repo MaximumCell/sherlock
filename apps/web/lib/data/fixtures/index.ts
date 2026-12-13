@@ -27,6 +27,7 @@ import { FIXTURE_MODULES, modulesFor } from "./catalogue";
 import { HELD_TICKS, SIGN_IN_DETAIL, fixtureQueueStatus, fixtureRefusal, isHeldTrigger } from "./limits";
 import { scoreFixtureCase } from "./exposure";
 import { entitiesForCandidate, syntheticCandidates } from "./people";
+import { fixtureNearby } from "./nearby";
 import { renderFixtureReport } from "./report";
 import { FIXTURE_USER_ID, createFixtureState, type FixtureState } from "./state";
 import { progressNote, syntheticFindings, type FixturePhoto } from "./synthetic";
@@ -645,6 +646,11 @@ export function createFixtureDataSource(options: FixtureOptions = {}): FixtureDa
       audit(caseId, "photo_claim_set", "investigator", { claim: (claim ?? null) as JsonObject | null });
       touch(c);
       return respond({ batch_id: jobs[0]?.batch_id ?? "", jobs });
+    },
+
+    async nearby(query) {
+      if (session.anonymous) throw new GatewayError(401, "Sign in with an account to look at live cameras.");
+      return respond(fixtureNearby(query));
     },
 
     async searchPlaces(query) {

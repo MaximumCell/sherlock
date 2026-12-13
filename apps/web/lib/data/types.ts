@@ -1,6 +1,7 @@
 import type { AdminSource } from "../admin/types";
 import type { PlaceHit } from "../geo";
 import type { DataMode } from "../env";
+import type { NearbyQuery, NearbyResult } from "../nearby";
 import type { PlatformEntry } from "../platforms";
 import type {
   AuditEntry,
@@ -133,4 +134,8 @@ export interface DataSource {
   geoCheck(caseId: string, body: GeoCheckBody): Promise<ScanResult>;
   /** Town and area names for the claim form (free public geocoder, called from the browser). */
   searchPlaces(query: string, signal?: AbortSignal): Promise<PlaceHit[]>;
+
+  // live cameras (public webcams and street-level images near a place; nothing is stored)
+  /** `GET /geo/nearby`: signed-in accounts only (401 otherwise); 404 when the place is not found. */
+  nearby(query: NearbyQuery): Promise<NearbyResult>;
 }

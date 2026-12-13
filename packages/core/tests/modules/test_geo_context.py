@@ -39,7 +39,7 @@ def _jpeg(*, gps=True, when="2025:06:14 20:40:00", offset=None, software="Exampl
 def store(monkeypatch):
     s = MemoryStore()
     set_store(s)
-    monkeypatch.setattr(geo, "NOMINATIM_MIN_INTERVAL_S", 0.0)
+    monkeypatch.setattr(geo.nearby, "NOMINATIM_MIN_INTERVAL_S", 0.0)
     monkeypatch.setattr(geo, "LENS_POLL_S", 0.01)
     monkeypatch.setattr(geo, "LENS_WAIT_S", 0.05)
     geo._reverse_cache.clear()

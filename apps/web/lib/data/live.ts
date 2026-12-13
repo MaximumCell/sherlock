@@ -18,6 +18,7 @@ import type {
 } from "../types";
 import { createGatewayAdminSource } from "../admin/gateway-source";
 import { searchPlacesOnline } from "../geo-search";
+import { nearbyPath, toNearbyResult } from "../nearby";
 import { photoPath } from "../uploads";
 import {
   createGateway,
@@ -478,6 +479,9 @@ export function createLiveDataSource(env: AppEnv, deps: LiveDeps = {}): DataSour
       };
     },
     searchPlaces: (query, signal) => searchPlacesOnline(query, signal),
+    async nearby(query) {
+      return toNearbyResult(await command<unknown>(nearbyPath(query), { retry: false }));
+    },
     async photoUrl(value) {
       if (!photoPath(value)) return null;
       try {

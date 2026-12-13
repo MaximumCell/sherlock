@@ -26,7 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from gateway import wake
 from gateway.logs import setup_logging
 from gateway.realtime import Listener, make_broker
-from gateway.routers import admin, cases, correlations, events, queue, reads, uploads
+from gateway.routers import admin, cases, correlations, events, geo, queue, reads, uploads
 from gateway.routers import auth as auth_routes
 from gateway.runner import Runner
 from gateway.schemas import Health, PlatformOut
@@ -166,6 +166,7 @@ def create_app(*, background: bool | None = None) -> FastAPI:
     app.include_router(uploads.router)
     app.include_router(cases.router)
     app.include_router(correlations.router)
+    app.include_router(geo.router)
     app.include_router(queue.router)
     app.include_router(admin.router)
     return app

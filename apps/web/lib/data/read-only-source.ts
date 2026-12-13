@@ -68,5 +68,6 @@ export function createReadOnlyDataSource(base: DataSource, view: AdminCaseView):
     photoUrl: () => Promise.resolve(null),
     geoCheck: () => refuse(),
     searchPlaces: () => Promise.resolve([]),
+    nearby: () => refuse(),
   };
 }

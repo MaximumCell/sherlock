@@ -238,3 +238,43 @@ auth provider (Clerk) may replace this later, so keep every auth detail inside `
 - Sign-in dialog: email + password, a "Create an account" / "I already have an account" switch,
   inline error with the server's message, password field with show/hide. Remove `login_token` URL
   handling and the failed-link toast.
+
+---
+
+## Feature: Live cameras page (public webcams + street images near any place)
+
+A simple way to look at public webcams and street-level images near a place, without a photo
+search. Nothing is stored: it is a lookup, not a case.
+
+### Server
+- Move the reusable parts of `sherlock_core/modules/geo_context.py` into plain async functions
+  (e.g. `sherlock_core/geo/nearby.py`): `geocode(http, text)` (Nominatim, keep the existing 1 req/s
+  lock and User-Agent), `fetch_webcams(http, lat, lon, radius_km)` and
+  `fetch_street_images(http, lat, lon)`, returning the same row shapes as today (`_webcam_rows`,
+  `_mapillary_images`). The modules call these; their behaviour and tests stay the same.
+- Ask Windy for `include=images,urls,location,player`; add `player` (the live or day player URL, when
+  the plan returns one) to each webcam row. No key or token ever appears in a response.
+- New route `GET /geo/nearby` with `q=<place text>` or `lat=&lon=` (one of the two; 400 otherwise),
+  optional `radius_km` (1-50, default 15). Signed-in accounts only (401 for anonymous / no token).
+  Rate limit: 30 lookups / 10 min per user and 60 / 10 min per origin (429 with a plain message).
+  In-memory cache 10 min keyed on the rounded point (2 decimals) + radius.
+  Response:
+  `{place: {label, lat, lon}, webcams: [...], webcams_status: "ok"|"none"|"unavailable"|"error",
+    street_images: [...], street_status: same set, links: links_for(lat, lon),
+    attribution: ["Webcams provided by windy.com", "Street-level images from Mapillary"]}`
+  `unavailable` = the key is not set on this server. 404 `We could not find that place.` when the
+  text does not geocode. Upstream failures never fail the whole response: that section says `error`.
+- Tests with respx (no network): q and lat/lon, missing keys, upstream error per section, cache hit,
+  auth, rate limit, no secrets in the body.
+
+### Web
+- New page `/cameras` titled "Live cameras", linked from the main nav ("Cameras") and the command menu.
+- A place box ("A town, an area or a landmark"), a "Use my location" button (browser geolocation,
+  only on click), and the existing OSM map component to pick a point. Optional radius select.
+- Results: the place label and map with markers; webcam cards (thumbnail, title, city, distance,
+  "Watch" opening the player in a dialog when `player` is set, otherwise "Open live view" to the
+  Windy page in a new tab); a street-image grid (thumbnail, date, distance, "Open in Mapillary");
+  the map links. Each section shows a plain message for none / unavailable / error.
+  Show the attribution lines. Signed out: the sign-in prompt instead of the form.
+- Fixture mode returns sample data so the page works in `/demo`-style fixture runs.
+- Tests: the data-source call, the page states (loading, results, none, unavailable, error, signed out).
